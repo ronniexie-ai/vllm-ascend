@@ -122,6 +122,8 @@ def make_worker(
     }
     if kv_cache_config is not None:
         config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        if not hasattr(kv_cache_config, "prefix_cache_retention_interval"):
+            kv_cache_config.prefix_cache_retention_interval = None
     config.cache_config.block_size = cache_block_size
     config.cache_config.prefix_match_unit = prefix_match_unit
     config.kv_events_config = None

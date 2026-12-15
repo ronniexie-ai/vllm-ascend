@@ -1,0 +1,466 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DMA host submission, descriptor ownership and NPU event fencing."""
+
+import gc
+import threading
+import weakref
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.simple import copy_backend, npu_mem_ops
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.simple.worker import SimpleCPUOffloadNPUWorker
+
+
+class FakeEvent:
+    def __init__(self, ready=False):
+        self.ready = ready
+        self.recorded_stream = None
+        self.sync_count = 0
+
+    def record(self, stream):
+        self.recorded_stream = stream
+
+    def query(self):
+        return self.ready
+
+    def synchronize(self):
+        self.sync_count += 1
+        self.ready = True
+
+
+@pytest.fixture
+def npu(monkeypatch):
+    compute = object()
+    npu = SimpleNamespace(
+        Event=FakeEvent, current_stream=lambda: compute, set_device=MagicMock(), stream=lambda _: nullcontext()
+    )
+    monkeypatch.setattr(torch, "npu", npu)
+    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock(side_effect=AssertionError("CUDA stream on NPU")))
+    return npu
+
+
+def make_worker(backend):
+    worker = SimpleCPUOffloadNPUWorker.__new__(SimpleCPUOffloadNPUWorker)
+    worker._backend = backend
+    worker._connector_metadata = None
+    worker._store_submitted = False
+    worker._store_compute_done = None
+    worker._load_events = []
+    worker._store_events = []
+    worker._pending_load_event_indices = set()
+    worker._pending_store_event_indices = set()
+    worker._completed_store_events = {}
+    worker._load_hwm = worker._store_hwm = -1
+    return worker
+
+
+@pytest.fixture
+def backend(npu, monkeypatch):
+    src, dst = {"kv": torch.zeros((4, 16), dtype=torch.uint8)}, {"kv": torch.zeros((4, 16), dtype=torch.uint8)}
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", MagicMock(), raising=False)
+    backend = copy_backend.NPUDmaCopyBackend()
+    backend.init(src, dst, torch.device("cpu"), MagicMock(), MagicMock())
+    yield backend
+    backend.shutdown()
+    cleanup = getattr(backend, "_thread", None)
+    if cleanup is not None:
+        cleanup.join(timeout=2)
+        assert not cleanup.is_alive()
+
+
+@pytest.mark.parametrize("is_store", [False, True])
+def test_descriptors_remain_alive_until_event_completion(backend, monkeypatch, is_store):
+    refs = []
+    published = threading.Event()
+
+    class PublishedEvents(list):
+        def append(self, value):
+            super().append(value)
+            published.set()
+
+    def swap(src, dst, sizes, direction):
+        refs.extend(weakref.ref(tensor) for tensor in (src, dst, sizes))
+
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", swap)
+    worker = make_worker(backend)
+    events = PublishedEvents()
+    if is_store:
+        worker._store_events = events
+    else:
+        worker._load_events = events
+    backend.launch_copy([0], [1], is_store, 7, events)
+    assert published.wait(timeout=2)
+    gc.collect()
+    assert all(ref() is not None for ref in refs)
+    assert worker._poll_stream_events(is_store) == -1
+    assert all(ref() is not None for ref in refs)
+    events[0][1].ready = True
+    assert worker._poll_stream_events(is_store) == 7
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
+def test_get_finished_reports_events_without_resubmitting_transfers(npu):
+    backend = MagicMock()
+    worker = make_worker(backend)
+    worker.bind_connector_metadata(
+        SimpleCPUOffloadMetadata(
+            load_event=1,
+            load_cpu_blocks=[0],
+            load_gpu_blocks=[1],
+            store_event=2,
+            store_gpu_blocks=[2],
+            store_cpu_blocks=[3],
+        )
+    )
+    worker.start_load_kv()
+    worker.wait_for_save()
+    worker.get_finished(set())
+    worker.get_finished(set())
+    worker.clear_connector_metadata()
+    assert backend.launch_copy.call_count == 2
+    assert [call.kwargs["is_store"] for call in backend.launch_copy.call_args_list] == [False, True]
+    barrier = backend.launch_copy.call_args_list[1].kwargs["wait_event"]
+    assert barrier.recorded_stream is npu.current_stream()
+
+
+def test_preemption_drains_host_queue_before_synchronizing_events(npu):
+    worker = make_worker(MagicMock())
+    event = FakeEvent()
+    worker._backend.drain_submissions.side_effect = lambda: worker._load_events.append((4, event))
+    worker.handle_preemptions(SimpleCPUOffloadMetadata(need_flush=True))
+    assert event.sync_count == 1
+    assert worker._load_hwm == 4
+    assert worker._load_events == []
+    worker._backend.release_completed.assert_called_once_with(False, 4)
+
+
+def test_copy_worker_failure_is_reported_even_without_pending_events(npu):
+    worker = make_worker(MagicMock())
+    worker._backend.check_error.side_effect = RuntimeError("copy worker failed")
+    with pytest.raises(RuntimeError, match="copy worker failed"):
+        worker.get_finished(set())
+
+
+def test_empty_source_with_nonempty_destination_is_rejected(monkeypatch):
+    src, dst = {"kv": torch.zeros((1, 4))}, {"kv": torch.zeros((1, 4))}
+    params = npu_mem_ops.build_params(src, dst, npu_mem_ops.DIRECTION_H2D)
+    swap = MagicMock()
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", swap, raising=False)
+    with pytest.raises(AssertionError, match="counts must match"):
+        npu_mem_ops.copy_blocks([], [0], params)
+    swap.assert_not_called()
+
+
+def test_completion_poll_does_not_repeat_already_submitted_load(npu):
+    backend = MagicMock()
+    worker = make_worker(backend)
+    worker.bind_connector_metadata(SimpleCPUOffloadMetadata(load_event=1, load_cpu_blocks=[0], load_gpu_blocks=[1]))
+    worker.start_load_kv()
+    worker.get_finished(set())
+    worker.get_finished(set())
+    backend.launch_copy.assert_called_once()
+
+
+@pytest.mark.parametrize("is_store", [False, True])
+@pytest.mark.parametrize("explicit_barrier", [False, True])
+def test_copy_waits_for_compute_without_synchronizing_device(backend, npu, is_store, explicit_barrier):
+    barrier = FakeEvent() if explicit_barrier else None
+    events = []
+    backend.launch_copy([0], [1], is_store, 1, events, wait_event=barrier)
+    backend.drain_submissions()
+    stream = backend._store_stream if is_store else backend._load_stream
+    dependency = stream.wait_event.call_args.args[0]
+    if explicit_barrier:
+        assert dependency is barrier
+    else:
+        assert dependency.recorded_stream is npu.current_stream()
+    assert len(events) == 1
+    assert events[0][1].recorded_stream is stream
+    assert events[0][1].sync_count == 0
+    stream.synchronize.assert_not_called()
+
+
+def test_load_and_store_with_same_event_number_have_independent_owners(backend):
+    worker = make_worker(backend)
+    backend.launch_copy([0], [1], False, 3, worker._load_events)
+    backend.launch_copy([1], [2], True, 3, worker._store_events)
+    backend.drain_submissions()
+    assert set(backend._keep_alive) == {(False, 3), (True, 3)}
+    worker._load_events[0][1].ready = True
+    worker._poll_stream_events(False)
+    assert set(backend._keep_alive) == {(True, 3)}
+    worker._store_events[0][1].ready = True
+    worker._poll_stream_events(True)
+    assert backend._keep_alive == {}
+
+
+def test_operator_failure_keeps_descriptors_and_propagates_error(backend, monkeypatch):
+    refs = []
+
+    def fail(src, dst, sizes, direction):
+        refs.extend(weakref.ref(t) for t in (src, dst, sizes))
+        raise RuntimeError("DMA submission failed")
+
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", fail)
+    backend.launch_copy([0], [1], False, 8, [])
+    with pytest.raises(RuntimeError, match="copy worker failed") as error:
+        backend.drain_submissions()
+    assert "DMA submission failed" in str(error.value.__cause__)
+    assert all(ref() is not None for ref in refs)
+    assert (False, 8) in backend._keep_alive
+    with pytest.raises(RuntimeError, match="copy worker failed"):
+        backend.launch_copy([0], [1], True, 9, [])
+
+
+def test_event_record_failure_does_not_release_submitted_dma(backend, npu):
+    class BrokenEvent(FakeEvent):
+        def record(self, stream):
+            raise RuntimeError("record failed")
+
+    npu.Event = BrokenEvent
+    backend.launch_copy([0], [1], False, 4, [], wait_event=FakeEvent())
+    with pytest.raises(RuntimeError, match="copy worker failed"):
+        backend.drain_submissions()
+    assert len(backend._keep_alive[(False, 4)]) == 3
+
+
+def test_failed_copy_drains_later_host_jobs_without_submitting_them(backend, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(1)
+        entered.set()
+        assert release.wait(timeout=2)
+        raise RuntimeError("first copy failed")
+
+    monkeypatch.setattr(copy_backend, "copy_blocks", fail)
+    try:
+        backend.launch_copy([0], [1], False, 1, [])
+        assert entered.wait(timeout=2)
+        backend.launch_copy([1], [2], False, 2, [])
+    finally:
+        release.set()
+    with pytest.raises(RuntimeError, match="copy worker failed"):
+        backend.drain_submissions()
+    assert calls == [1]
+    assert backend._queue.unfinished_tasks == 0
+
+
+def test_duplicate_inflight_event_cannot_overwrite_descriptor_owners(backend):
+    events = []
+    backend.launch_copy([0], [1], False, 2, events)
+    backend.drain_submissions()
+    owner = backend._keep_alive[(False, 2)]
+    backend.launch_copy([1], [2], False, 2, events)
+    with pytest.raises(RuntimeError, match="copy worker failed") as error:
+        backend.drain_submissions()
+    assert "Duplicate" in str(error.value.__cause__)
+    assert backend._keep_alive[(False, 2)] is owner
+    assert len(events) == 1
+
+
+def test_submission_timeout_keeps_live_buffers(backend, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    original = copy_backend.copy_blocks
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=2)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(copy_backend, "copy_blocks", blocked)
+    backend._SUBMISSION_TIMEOUT = 0.01
+    try:
+        backend.launch_copy([0], [1], False, 1, [])
+        assert entered.wait(timeout=2)
+        with pytest.raises(TimeoutError, match="submission drain"):
+            backend.drain_submissions()
+        assert backend._cache_refs is not None
+        assert backend._queue.unfinished_tasks == 1
+    finally:
+        release.set()
+        backend._SUBMISSION_TIMEOUT = 2
+        backend.drain_submissions()
+
+
+def test_shutdown_timeout_retains_buffers_until_host_and_device_complete(backend, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    original = copy_backend.copy_blocks
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=2)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(copy_backend, "copy_blocks", blocked)
+    backend._SHUTDOWN_TIMEOUT = 0.01
+    try:
+        backend.launch_copy([0], [1], False, 1, [])
+        assert entered.wait(timeout=2)
+        backend.shutdown()
+        assert backend._cache_refs is not None
+        assert backend._thread.is_alive()
+        with pytest.raises(RuntimeError, match="shut down"):
+            backend.launch_copy([0], [1], True, 2, [])
+    finally:
+        release.set()
+        backend._thread.join(timeout=2)
+    assert not backend._thread.is_alive()
+    assert backend._cache_refs is None
+    assert not backend._keep_alive
+    backend._load_stream.synchronize.assert_called_once()
+    backend._store_stream.synchronize.assert_called_once()
+
+
+def test_failed_shutdown_sync_retains_owners_and_can_retry(backend):
+    backend.launch_copy([0], [1], False, 1, [])
+    backend.drain_submissions()
+    backend._load_stream.synchronize.side_effect = [RuntimeError("sync failed"), None]
+    backend._SHUTDOWN_TIMEOUT = 0.01
+    backend.shutdown()
+    assert backend._cache_refs is not None
+    assert backend._keep_alive
+    backend.shutdown()
+    backend._thread.join(timeout=2)
+    assert not backend._thread.is_alive()
+    assert backend._cache_refs is None
+    assert not backend._keep_alive
+
+
+def test_fifo_completion_never_publishes_a_later_ready_event(npu):
+    worker = make_worker(MagicMock())
+    first, second = FakeEvent(), FakeEvent(ready=True)
+    worker._load_events = [(2, first), (3, second)]
+    assert worker._poll_stream_events(False) == -1
+    worker._backend.release_completed.assert_not_called()
+    first.ready = True
+    assert worker._poll_stream_events(False) == 3
+    assert [call.args for call in worker._backend.release_completed.call_args_list] == [(False, 2), (False, 3)]
+
+
+def test_failed_flush_does_not_advance_watermark_or_release_descriptors(npu):
+    worker = make_worker(MagicMock())
+    event = MagicMock()
+    event.synchronize.side_effect = RuntimeError("device failure")
+    worker._load_events = [(1, event)]
+    with pytest.raises(RuntimeError, match="device failure"):
+        worker._flush_and_sync_all()
+    assert worker._load_hwm == -1
+    assert worker._load_events == [(1, event)]
+    worker._backend.release_completed.assert_not_called()
+
+
+def test_each_store_step_uses_a_fresh_compute_dependency(npu):
+    worker = make_worker(MagicMock())
+    for event_idx in [1, 2]:
+        worker.bind_connector_metadata(
+            SimpleCPUOffloadMetadata(store_event=event_idx, store_gpu_blocks=[0], store_cpu_blocks=[1])
+        )
+        # No-forward steps still submit the store through metadata cleanup.
+        worker.clear_connector_metadata()
+    calls = worker._backend.launch_copy.call_args_list
+    assert len(calls) == 2
+    assert calls[0].kwargs["wait_event"] is not calls[1].kwargs["wait_event"]
+    assert all(call.kwargs["wait_event"].recorded_stream is npu.current_stream() for call in calls)
+
+
+def test_no_preemption_does_not_drain_or_synchronize(npu):
+    worker = make_worker(MagicMock())
+    worker.handle_preemptions(SimpleCPUOffloadMetadata(need_flush=False))
+    worker._backend.drain_submissions.assert_not_called()
+
+
+def test_device_binding_failure_is_reported_without_stranding_queue(npu, monkeypatch):
+    attempted = threading.Event()
+    original = npu.set_device
+
+    def fail(device):
+        attempted.set()
+        raise RuntimeError("set device failed")
+
+    npu.set_device = fail
+    backend = copy_backend.NPUDmaCopyBackend()
+    try:
+        caches = {"kv": torch.zeros((2, 4), dtype=torch.uint8)}
+        backend.init(caches, caches, torch.device("cpu"), MagicMock(), MagicMock())
+        assert attempted.wait(timeout=2)
+        with pytest.raises(RuntimeError, match="copy worker failed") as error:
+            backend.drain_submissions()
+        assert "set device failed" in str(error.value.__cause__)
+        assert backend._queue.unfinished_tasks == 0
+    finally:
+        npu.set_device = original
+        backend.shutdown()
+
+
+def test_shutdown_cannot_admit_a_job_after_the_stop_marker(backend, npu):
+    entered, release = threading.Event(), threading.Event()
+    failures = []
+
+    class PausedBarrier(FakeEvent):
+        def record(self, stream):
+            entered.set()
+            assert release.wait(timeout=2)
+
+    npu.Event = PausedBarrier
+
+    def submit():
+        try:
+            backend.launch_copy([0], [1], False, 1, [])
+        except RuntimeError as exc:
+            failures.append(str(exc))
+
+    submitter = threading.Thread(target=submit)
+    submitter.start()
+    try:
+        assert entered.wait(timeout=2)
+        backend.shutdown()
+    finally:
+        release.set()
+        submitter.join(timeout=2)
+    assert not submitter.is_alive()
+    assert failures == ["KV copy backend is shut down"]
+    assert backend._queue.unfinished_tasks == 0
+    assert backend._queue.empty()
+
+
+def test_block_lists_are_snapshotted_before_worker_dispatch(backend, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    captured = []
+    original = copy_backend.copy_blocks
+
+    def blocked(src, dst, *args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=2)
+        captured.append((list(src), list(dst)))
+        return original(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(copy_backend, "copy_blocks", blocked)
+    source, destination = [0], [1]
+    try:
+        backend.launch_copy(source, destination, False, 1, [])
+        assert entered.wait(timeout=2)
+        source[:] = [2]
+        destination[:] = [3]
+    finally:
+        release.set()
+    backend.drain_submissions()
+    assert captured == [([0], [1])]
+
+
+def test_empty_transfer_does_not_call_dma_but_completes_its_event(backend, monkeypatch):
+    swap = MagicMock()
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", swap)
+    worker = make_worker(backend)
+    backend.launch_copy([], [], False, 1, worker._load_events)
+    worker._flush_and_sync_all()
+    swap.assert_not_called()
+    assert worker._load_hwm == 1
+    assert not backend._keep_alive

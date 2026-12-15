@@ -58,6 +58,7 @@ from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
+    split_if_not_byte_contiguous,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     reconstruct_shared_pages as _reconstruct_shared_pages,
@@ -779,7 +780,16 @@ class KVCacheRecvingThread(threading.Thread):
                     continue
                 block_len = block_len_arr[k]
                 block_stride = block_stride_arr[k]
-                for remote_block_id, local_block_id in zip(grouped_remote_block_ids, grouped_local_block_ids):
+                # Adjacent IDs can still have padding between payloads. Merge
+                # only byte-contiguous ranges, otherwise later pages stay stale.
+                remote_groups, local_groups = split_if_not_byte_contiguous(
+                    grouped_remote_block_ids,
+                    grouped_local_block_ids,
+                    block_stride,
+                    block_stride,
+                    block_len,
+                )
+                for remote_block_id, local_block_id in zip(remote_groups, local_groups):
                     src = src_layer_base_addr + local_block_id[0] * block_stride
                     dst = dst_layer_base_addr + remote_block_id[0] * block_stride
                     length = block_len * len(local_block_id)

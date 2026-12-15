@@ -25,6 +25,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
+    KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
     MLAAttentionSpec,
@@ -33,6 +34,8 @@ from vllm.v1.kv_cache_interface import (
 )
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_scheduler as scheduler_module
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker as worker_module
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -1355,7 +1358,9 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             scheduler = KVPoolScheduler(
                 config,
                 use_layerwise=True,
-                kv_cache_config=SimpleNamespace(kv_cache_groups=coordinator.kv_cache_groups),
+                kv_cache_config=SimpleNamespace(
+                    kv_cache_groups=coordinator.kv_cache_groups, prefix_cache_retention_interval=None
+                ),
             )
         return scheduler
 
@@ -1430,3 +1435,38 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("interval", [None, 0, 128, 256])
+@pytest.mark.parametrize("with_kv_config", [False, True])
+def test_retention_from_config_reaches_scheduler_and_worker(monkeypatch, interval, with_kv_config):
+    config = make_config(extra_config={"backend": "mooncake"}, block_size=64)
+    config.cache_config.prefix_cache_retention_interval = 512 if with_kv_config else interval
+    config.cache_config.hash_block_size = 4
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    groups = [
+        KVCacheGroupSpec(["full"], FullAttentionSpec(block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)),
+        KVCacheGroupSpec(
+            ["swa"],
+            SlidingWindowSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, sliding_window=8),
+        ),
+    ]
+    kv_config = KVCacheConfig(
+        num_blocks=128, kv_cache_tensors=[], kv_cache_groups=groups, prefix_cache_retention_interval=interval
+    )
+    # A stale legacy value must neither override None/0 nor the configured interval.
+    monkeypatch.setattr(scheduler_module.envs, "VLLM_PREFIX_CACHE_RETENTION_INTERVAL", 1024, raising=False)
+    with patch.object(scheduler_module, "LookupKeyClient"):
+        scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=kv_config if with_kv_config else None)
+    assert scheduler.retention_interval == interval
+
+    worker = worker_module.KVPoolWorker.__new__(worker_module.KVPoolWorker)
+    worker.kv_cache_config = kv_config
+    worker.use_hybrid = True
+    worker.cache_transfer_granularity = 64
+    worker.hash_block_size = 4
+    worker.grouped_block_size = [64, 4]
+    worker.kv_cache_group_families = ["full", "swa"]
+    with patch.object(worker_module, "AscendStoreCoordinator") as coordinator:
+        worker._build_cache_coordinator(config)
+    assert coordinator.call_args.kwargs["retention_interval"] == interval

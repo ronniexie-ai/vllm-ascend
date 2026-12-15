@@ -72,16 +72,20 @@ def copy_blocks(
     src_block_ids: list[int],
     dst_block_ids: list[int],
     params: BatchMemcpyParams,
-) -> None:
+    *,
+    keep_alive: list[torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Issue a batched async DMA on the *current* NPU stream.
 
     The caller is expected to be inside a ``torch.npu.stream(...)``
     context so the issued copies bind to the dedicated transfer stream.
+    Retain the returned descriptors until the stream event completes. Passing
+    ``keep_alive`` also retains them if the device call fails after submission.
     """
     n = len(src_block_ids)
-    if n == 0:
-        return
     assert n == len(dst_block_ids), "src/dst block counts must match"
+    if n == 0:
+        return None
 
     src_ids = np.asarray(src_block_ids, dtype=np.int64)
     dst_ids = np.asarray(dst_block_ids, dtype=np.int64)
@@ -96,4 +100,8 @@ def copy_blocks(
     batch_dst = torch.from_numpy(dst_all)
     batch_sizes = torch.from_numpy(sz_all)
 
+    descriptors = (batch_src, batch_dst, batch_sizes)
+    if keep_alive is not None:
+        keep_alive.extend(descriptors)
     torch.ops._C_ascend.swap_blocks_batch(batch_src, batch_dst, batch_sizes, params.direction)
+    return descriptors

@@ -26,6 +26,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
@@ -208,6 +209,43 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
 def _make_kv_cache_tensor(size: int, layer_names: list[str]) -> KVCacheTensor:
     """Build a KVCacheTensor; vLLM #51718 renamed shared_by -> layers on main."""
     return KVCacheTensor(size=size, layers=layer_names, layer_stride=0, block_stride=0, offset=0)
+
+
+@pytest.mark.parametrize(
+    ("interval", "expected_window_pages", "divergent_hit"),
+    [(None, 8, 192), (0, 2, 0), (128, 4, 128)],
+)
+def test_configured_retention_bounds_window_pages_and_preserves_replay(interval, expected_window_pages, divergent_hit):
+    """Sparse retention must release old checkpoints without losing replay hits."""
+    register_all_kvcache_specs(None)
+    specs = [
+        FullAttentionSpec(block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16),
+        SlidingWindowSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, sliding_window=8),
+    ]
+    config = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec([str(i)], spec) for i, spec in enumerate(specs)],
+        prefix_cache_retention_interval=interval,
+    )
+    coordinator = AscendHybridKVCacheCoordinator(
+        config, max_model_len=1024, use_eagle=False, enable_caching=True,
+        enable_kv_cache_events=False, dcp_world_size=1, pcp_world_size=1,
+        hash_block_size=4, scheduler_block_size=64, max_in_flight_tokens=256,
+    )
+    hashes = [bytes([i + 1]) * 32 for i in range(64)]
+    request = SimpleNamespace(request_id="warmup", block_hashes=hashes,
+                              num_prompt_tokens=257, shared_prefix_boundary=None)
+    for manager in coordinator.single_type_managers:
+        manager.allocate_new_blocks(request.request_id, 256, 256)
+    coordinator.cache_blocks(request, 256)
+    window_pages = coordinator.single_type_managers[1].req_to_blocks[request.request_id]
+    assert sum(page.block_hash is not None for page in window_pages) == expected_window_pages
+    coordinator.free(request.request_id)
+    assert coordinator.find_longest_cache_hit(hashes, 256)[1] == 256
+    # A later request diverges before the final semantic boundary. Periodic
+    # checkpoints allow reuse here; interval=0 only preserves the final tail.
+    assert coordinator.find_longest_cache_hit(hashes, 192)[1] == divergent_hit
 
 
 def test_partial_hash_alignment_reaches_real_managers_and_cached_blocks():

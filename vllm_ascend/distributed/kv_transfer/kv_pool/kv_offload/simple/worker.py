@@ -15,19 +15,20 @@ and only overrides what differs on NPU:
   CUDA-only, and transfer streams drop the lowest-priority hint that
   ``torch.npu.Stream`` does not yet expose.
 
-All other handler entry points — ``bind_connector_metadata``,
-``clear_connector_metadata``, ``start_load_kv``, ``wait_for_save``,
-``build_connector_worker_meta``, ``handle_preemptions``,
-``_flush_and_sync_all``, ``_poll_stream_events`` — are inherited
-verbatim.
+Loads use upstream ``start_load_kv``; stores use NPU compute barriers in
+``wait_for_save``. Completion polling and preemption flushes drain host
+submissions before observing events and release DMA descriptors only after
+the corresponding device transfer completes.
 """
 
+import copy
 from typing import TYPE_CHECKING
 
 import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.utils.platform_utils import is_pin_memory_available
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec, UniformTypeKVCacheSpecs
 from vllm.v1.simple_kv_offload.worker import SimpleCPUOffloadWorker
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import reconstruct_shared_pages
@@ -94,33 +95,85 @@ class SimpleCPUOffloadNPUWorker(SimpleCPUOffloadWorker):
             logger.warning("No NPU KV caches to offload.")
             return
 
-        first_tensor = _flatten_kv_value(next(iter(kv_caches.values())))[0]
-        self.device = first_tensor.device
+        first_tensors = _flatten_kv_value(next(iter(kv_caches.values())))
+        if not first_tensors:
+            raise ValueError("KV cache layer has no tensors")
+        self.device = first_tensors[0].device
 
         assert self.kv_cache_config is not None
         num_blocks = self.kv_cache_config.num_blocks
 
-        descriptors = getattr(self.kv_cache_config, "kv_cache_tensors", ())
-        if any(getattr(descriptor, "layer_stride", 0) > 0 for descriptor in descriptors):
-            # Layerwise plans place many independent page grids in one
-            # allocation. Storage-only deduplication would save only the
-            # first grid and leave every other layer unrestored on a hit.
-            unique_caches = self._build_configured_block_views(kv_caches, num_blocks)
-        else:
-            # Legacy layouts use separate allocations for K/V or alias one
-            # complete tensor. Preserve their existing block-view contract.
-            unique_caches = {}
-            seen_ptrs: set[int] = set()
-            for layer_name, value in kv_caches.items():
-                for sub_idx, tensor in enumerate(_flatten_kv_value(value)):
-                    storage = tensor.untyped_storage()
-                    ptr = storage.data_ptr()
-                    if ptr in seen_ptrs:
-                        continue
-                    seen_ptrs.add(ptr)
+        if num_blocks <= 0:
+            raise ValueError("KV cache must contain at least one block")
+        block_dims = {}
+        for group in getattr(self.kv_cache_config, "kv_cache_groups", ()):
+            for name in group.layer_names:
+                spec = group.kv_cache_spec
+                if isinstance(spec, UniformTypeKVCacheSpecs):
+                    spec = spec.kv_cache_specs[name]
+                value = kv_caches.get(name)
+                # Combined attention uses (2, blocks, block_size, heads, dim).
+                # A tuple/list instead contains separate blocks-outermost planes.
+                if (
+                    isinstance(value, torch.Tensor)
+                    and value.ndim == 5
+                    and value.shape[0] == 2
+                    and isinstance(spec, FullAttentionSpec)
+                    and not isinstance(spec, MLAAttentionSpec)
+                ):
+                    block_dims[name] = 1
+                else:
+                    block_dims[name] = 0
 
-                    key = layer_name if sub_idx == 0 else f"{layer_name}.{sub_idx}"
-                    unique_caches.update(self._build_block_views(key, tensor, num_blocks))
+        configured = []
+        configured_layers = set()
+        for descriptor in getattr(self.kv_cache_config, "kv_cache_tensors", ()):
+            if descriptor.layer_stride <= 0:
+                continue
+            storages = set()
+            one_page_per_layer = True
+            for name in descriptor.layers:
+                regions = []
+                for tensor in _flatten_kv_value(kv_caches[name]):
+                    storages.add((tensor.device, tensor.untyped_storage().data_ptr()))
+                    regions.extend(self._block_regions(tensor, num_blocks, block_dims.get(name)))
+                if not regions:
+                    raise ValueError(f"KV cache layer {name!r} has no tensors")
+                base = min(offset for offset, _, _ in regions)
+                stride = regions[0][1]
+                one_page_per_layer &= all(
+                    step == stride and offset - base + span <= stride for offset, step, span in regions
+                )
+            # Descriptor placement is usable only when the runtime really
+            # shares storage and every component belongs to the same page grid.
+            if len(storages) == 1 and one_page_per_layer:
+                configured.append(descriptor)
+                configured_layers.update(descriptor.layers)
+
+        unique_caches = {}
+        if configured:
+            unique_caches.update(self._build_configured_block_views(kv_caches, num_blocks, configured, block_dims))
+        runtime_caches = {name: value for name, value in kv_caches.items() if name not in configured_layers}
+        runtime_views = self._build_runtime_block_views(runtime_caches, num_blocks, block_dims)
+        for i, (key, tensor) in enumerate(runtime_views.items()):
+            while key in unique_caches:
+                key += ".alias"
+            unique_caches[key] = tensor
+        # Merge exact aliases only; overlapping grids with different block-ID
+        # addressing cannot safely be copied together.
+        pages = {}
+        for key, tensor in unique_caches.items():
+            identity = (tensor.device, tensor.untyped_storage().data_ptr(), tensor.storage_offset(), tensor.stride(0))
+            if identity not in pages:
+                pages[identity] = (key, tensor)
+        unique_caches = dict(pages.values())
+        intervals = sorted(
+            (str(t.device), t.untyped_storage().data_ptr(), t.storage_offset(), t.storage_offset() + t.numel())
+            for t in unique_caches.values()
+        )
+        for left, right in zip(intervals, intervals[1:]):
+            if left[:2] == right[:2] and right[2] < left[3]:
+                raise ValueError("KV page grids overlap with incompatible block addressing")
 
         per_tensor_bpb = [t.stride(0) * t.element_size() for t in unique_caches.values()]
         total_bytes_per_block = sum(per_tensor_bpb)
@@ -172,6 +225,8 @@ class SimpleCPUOffloadNPUWorker(SimpleCPUOffloadWorker):
         self,
         kv_caches: dict[str, torch.Tensor | tuple | list],
         num_blocks: int,
+        descriptors=None,
+        block_dims=None,
     ) -> dict[str, torch.Tensor]:
         """Expose every planned page, merging only actual page aliases.
 
@@ -182,7 +237,12 @@ class SimpleCPUOffloadNPUWorker(SimpleCPUOffloadWorker):
         assert self.kv_cache_config is not None
         views: dict[str, torch.Tensor] = {}
         seen_pages: set[tuple[int, int, int]] = set()
-        for page in reconstruct_shared_pages(self.kv_cache_config, kv_caches):
+        config = self.kv_cache_config
+        if descriptors is not None:
+            config = copy.copy(config)
+            config.kv_cache_tensors = descriptors
+        block_dims = block_dims or {}
+        for page in reconstruct_shared_pages(config, kv_caches):
             layer_name, placement_offset = page.placements[0]
             tensor = min(_flatten_kv_value(kv_caches[layer_name]), key=lambda value: value.data_ptr())
             page_base = tensor.data_ptr() - placement_offset
@@ -195,6 +255,33 @@ class SimpleCPUOffloadNPUWorker(SimpleCPUOffloadWorker):
             page_size = page.block_stride
             if page_size <= 0 or storage_offset < 0 or storage_offset + num_blocks * page_size > storage.nbytes():
                 raise ValueError(f"Configured KV page grid exceeds its backing allocation: {page.placements}")
+            for name, _ in page.placements:
+                for value in _flatten_kv_value(kv_caches[name]):
+                    if value.untyped_storage().data_ptr() != storage.data_ptr():
+                        raise ValueError("Configured KV page aliases have inconsistent backing storage")
+                    runtime_block_dim = block_dims.get(name)
+                    if runtime_block_dim is None:
+                        if value.ndim >= 5 and value.shape[0] == 2 and value.shape[1] >= num_blocks and num_blocks <= 2:
+                            raise ValueError("Ambiguous KV block axis requires the layer cache spec")
+                        runtime_block_dim = 0 if value.shape[0] >= num_blocks else 1
+                    if value.ndim <= runtime_block_dim:
+                        raise ValueError(f"Cannot locate KV block axis in shape {tuple(value.shape)}")
+                    for offset, stride, span in self._block_regions(value, num_blocks, runtime_block_dim):
+                        # A scheduler page may contain several contiguous
+                        # kernel pages when the attention backend splits a
+                        # logical block (for example, 256 -> 128 tokens).
+                        # ``create_kv_cache_views`` divides the runtime
+                        # stride by that ratio, while the descriptor keeps
+                        # the scheduler page size used for offload.
+                        if stride <= 0 or page_size % stride:
+                            raise ValueError("Configured KV page stride is incompatible with runtime backing")
+                        kernel_pages_per_scheduler_page = page_size // stride
+                        if value.shape[runtime_block_dim] < num_blocks * kernel_pages_per_scheduler_page:
+                            raise ValueError("Configured KV page grid has insufficient runtime kernel blocks")
+                        inner = offset - storage_offset
+                        last_offset = offset + (num_blocks * kernel_pages_per_scheduler_page - 1) * stride
+                        if inner < 0 or last_offset - storage_offset + span > num_blocks * page_size:
+                            raise ValueError("Configured KV page grid disagrees with runtime backing")
             page_key = (storage.data_ptr(), storage_offset, page_size)
             if page_key in seen_pages:
                 continue
@@ -204,124 +291,130 @@ class SimpleCPUOffloadNPUWorker(SimpleCPUOffloadWorker):
             )
         return views
 
+    def wait_for_save(self) -> None:
+        """Submit each store once, after the current NPU compute stream."""
+        metadata = self._connector_metadata
+        if metadata is not None and metadata.store_gpu_blocks and not self._store_submitted:
+            # A fresh event cannot be re-recorded while a queued job still
+            # depends on the previous step's compute boundary.
+            compute_done = torch.npu.Event()
+            compute_done.record(torch.npu.current_stream())
+            self._store_compute_done = compute_done
+            self._backend.launch_copy(
+                metadata.store_gpu_blocks,
+                metadata.store_cpu_blocks,
+                is_store=True,
+                event_idx=metadata.store_event,
+                events_list=self._store_events,
+                wait_event=compute_done,
+            )
+            self._store_submitted = True
+
     def get_finished(
         self,
         finished_req_ids: set[str],
     ) -> tuple[set[str] | None, set[str] | None]:
-        """Submit NPU transfers and report completed events.
+        # Current vLLM submits loads in start_load_kv and stores in
+        # wait_for_save. Re-submitting here races page reuse and duplicates
+        # events. Preserve the upstream reporting state machine.
+        self._backend.check_error()
+        return super().get_finished(finished_req_ids)
 
-        This mirrors vLLM's worker state machine. The only platform-specific
-        difference is recording the store barrier with ``torch.npu`` instead
-        of the CUDA stream used by the upstream implementation.
-        """
-        metadata = self._connector_metadata
-        if metadata is not None:
-            if metadata.load_cpu_blocks:
-                self._backend.launch_copy(
-                    metadata.load_cpu_blocks,
-                    metadata.load_gpu_blocks,
-                    is_store=False,
-                    event_idx=metadata.load_event,
-                    events_list=self._load_events,
-                )
-            if metadata.store_gpu_blocks:
-                store_compute_done = self._store_compute_done
-                if store_compute_done is None:
-                    store_compute_done = torch.npu.Event()
-                    self._store_compute_done = store_compute_done
-                store_compute_done.record(torch.npu.current_stream())
-                self._backend.launch_copy(
-                    metadata.store_gpu_blocks,
-                    metadata.store_cpu_blocks,
-                    is_store=True,
-                    event_idx=metadata.store_event,
-                    events_list=self._store_events,
-                    wait_event=store_compute_done,
-                )
+    def _poll_stream_events(self, is_store: bool) -> int:
+        self._backend.drain_submissions()
+        events = self._store_events if is_store else self._load_events
+        hwm = self._store_hwm if is_store else self._load_hwm
+        while events:
+            event_idx, event = events[0]
+            if not event.query():
+                break
+            self._backend.release_completed(is_store, event_idx)
+            hwm = event_idx
+            events.pop(0)
+        if is_store:
+            self._store_hwm = hwm
+        else:
+            self._load_hwm = hwm
+        return hwm
 
-        finished_recving: set[str] = set()
-        if self._pending_load_event_indices:
-            load_watermark = self._poll_stream_events(is_store=False)
-            for event_idx in [
-                event_idx for event_idx in self._pending_load_event_indices if event_idx <= load_watermark
-            ]:
-                self._pending_load_event_indices.discard(event_idx)
-                req_ids = metadata.load_event_to_reqs.get(event_idx) if metadata is not None else None
-                if req_ids:
-                    finished_recving.update(req_ids)
-
-        if self._pending_store_event_indices:
-            store_watermark = self._poll_stream_events(is_store=True)
-            for event_idx in [
-                event_idx for event_idx in self._pending_store_event_indices if event_idx <= store_watermark
-            ]:
-                self._pending_store_event_indices.discard(event_idx)
-                self._completed_store_events[event_idx] = 1
-
-        return None, finished_recving or None
+    def _flush_and_sync_all(self) -> None:
+        # A host-queued job may not have published its event yet. Drain that
+        # queue before synchronizing, especially before preempted page reuse.
+        self._backend.drain_submissions()
+        for is_store, events in ((False, self._load_events), (True, self._store_events)):
+            while events:
+                event_idx, event = events[0]
+                event.synchronize()
+                self._backend.release_completed(is_store, event_idx)
+                if is_store:
+                    self._store_hwm = event_idx
+                else:
+                    self._load_hwm = event_idx
+                events.pop(0)
 
     @staticmethod
-    def _build_block_views(
-        key: str,
-        tensor: torch.Tensor,
-        num_blocks: int,
-    ) -> dict[str, torch.Tensor]:
-        """Return ``{name: [num_blocks, block_bytes] int8 view}`` for one tensor.
-
-        Sizes views from the tensor's own metadata, NOT
-        ``storage.nbytes()``. When offload is enabled,
-        ``NPUModelRunner._allocate_kv_cache_tensors`` over-allocates
-        each KV tensor by ``+alignment`` (2 MiB) and slices back with
-        ``_align_memory(...)[:size]``; ``storage.nbytes()`` then
-        includes alignment-driven leading offset *and* trailing
-        padding that are not part of the block grid (the total is in
-        general not a multiple of ``num_blocks``).
-
-        Most Ascend layers register K and V as separate blocks-outermost
-        tensors (single segment). The ``cache_only_layers`` path with
-        ``AscendAttentionBackend`` produces ``(N, num_blocks, ...)`` —
-        N segments stacked in one allocation; we split it into N keyed
-        views. The runner's actual blocks-dim size may exceed
-        ``kv_cache_config.num_blocks``; we only view the leading
-        ``num_blocks`` blocks the connector knows about.
-        """
+    def _block_regions(tensor: torch.Tensor, num_blocks: int, block_dim=None):
+        if num_blocks <= 0 or tensor.numel() == 0:
+            raise ValueError("KV block views require nonempty tensors and positive block count")
+        if block_dim is None:
+            if tensor.ndim >= 5 and tensor.shape[0] == 2 and tensor.shape[1] >= num_blocks and num_blocks <= 2:
+                raise ValueError("Ambiguous KV block axis requires the layer cache spec")
+            block_dim = 0 if tensor.shape[0] >= num_blocks else 1
+        if tensor.ndim <= block_dim or tensor.shape[block_dim] < num_blocks:
+            raise ValueError(f"Cannot locate {num_blocks} KV blocks in shape {tuple(tensor.shape)}")
         el = tensor.element_size()
+        stride = tensor.stride(block_dim) * el
+        span = el + sum((tensor.shape[i] - 1) * tensor.stride(i) * el for i in range(block_dim + 1, tensor.ndim))
+        if stride <= 0 or span > stride:
+            raise ValueError("KV payload does not fit its block stride")
+        count = tensor.shape[0] if block_dim == 1 else 1
+        return [(tensor.storage_offset() * el + i * tensor.stride(0) * el, stride, span) for i in range(count)]
+
+    @staticmethod
+    def _byte_page_view(tensor, offset, stride, num_blocks):
         storage = tensor.untyped_storage()
-        storage_offset_bytes = tensor.storage_offset() * el
+        if offset < 0 or offset + num_blocks * stride > storage.nbytes():
+            raise ValueError("Runtime KV page grid exceeds its backing allocation")
+        return torch.empty(0, dtype=torch.int8, device=tensor.device).set_(
+            storage, offset, (num_blocks, stride), (stride, 1)
+        )
 
-        if tensor.ndim >= 1 and tensor.shape[0] >= num_blocks:
-            # Single-segment, blocks-outermost.
-            page_size_bytes = tensor.stride(0) * el
-            data_bytes = num_blocks * page_size_bytes
-            raw = torch.empty(0, dtype=torch.int8, device=tensor.device).set_(
-                storage, storage_offset_bytes, (data_bytes,)
-            )
-            return {key: raw.view(num_blocks, page_size_bytes)}
+    @classmethod
+    def _build_runtime_block_views(cls, kv_caches, num_blocks, block_dims):
+        by_storage = {}
+        for name, value in kv_caches.items():
+            tensors = _flatten_kv_value(value)
+            if not tensors:
+                raise ValueError(f"KV cache layer {name!r} has no tensors")
+            for sub_idx, tensor in enumerate(tensors):
+                storage = tensor.untyped_storage()
+                key = name if sub_idx == 0 else f"{name}.{sub_idx}"
+                regions = cls._block_regions(tensor, num_blocks, block_dims.get(name))
+                for i, (offset, stride, span) in enumerate(regions):
+                    label = key if len(regions) == 1 else f"{key}.{i}"
+                    by_storage.setdefault((tensor.device, storage.data_ptr(), stride), []).append(
+                        (offset, span, tensor, label)
+                    )
+        views = {}
+        for (_, _, stride), candidates in by_storage.items():
+            candidates.sort(key=lambda item: item[0])
+            grids = []
+            for offset, span, tensor, label in candidates:
+                if grids and offset - grids[-1][0] < stride:
+                    if offset - grids[-1][0] + span > stride:
+                        raise ValueError("KV aliases cross their physical page boundary")
+                    continue
+                grids.append((offset, tensor, label))
+            for offset, tensor, label in grids:
+                while label in views:
+                    label += ".alias"
+                views[label] = cls._byte_page_view(tensor, offset, stride, num_blocks)
+        return views
 
-        # Multi-segment: ``(N, num_blocks, ...)`` is the only NPU layout
-        # observed (N=2 for K|V stacked). We assume a single outer
-        # partition dim before the blocks dim.
-        # NOTE: ``seg_page_size_bytes`` is per-segment (e.g. just K or
-        # just V), NOT the full KVCacheSpec page size — for this stacked
-        # layout the full page would be ``n_segments * seg_page_size_bytes``.
-        # Naming aligns with the ``seg_data_bytes`` / ``seg_stride_bytes``
-        # prefix convention used below.
-        if tensor.ndim < 2 or tensor.shape[1] < num_blocks:
-            raise RuntimeError(
-                f"_build_block_views[{key}]: cannot locate blocks dim "
-                f"(expected shape[0] or shape[1] >= {num_blocks}) in "
-                f"shape {tuple(tensor.shape)}"
-            )
-        seg_page_size_bytes = tensor.stride(1) * el
-        seg_data_bytes = num_blocks * seg_page_size_bytes
-        seg_stride_bytes = tensor.stride(0) * el
-        n_segments = tensor.shape[0]
-        total_bytes = (n_segments - 1) * seg_stride_bytes + seg_data_bytes
-
-        raw = torch.empty(0, dtype=torch.int8, device=tensor.device).set_(storage, storage_offset_bytes, (total_bytes,))
-        segs: dict[str, torch.Tensor] = {}
-        for idx in range(n_segments):
-            start = idx * seg_stride_bytes
-            chunk = raw[start : start + seg_data_bytes]
-            segs[f"{key}.{idx}"] = chunk.view(num_blocks, seg_page_size_bytes)
-        return segs
+    @classmethod
+    def _build_block_views(cls, key, tensor, num_blocks):
+        regions = cls._block_regions(tensor, num_blocks)
+        return {
+            key if len(regions) == 1 else f"{key}.{i}": cls._byte_page_view(tensor, offset, stride, num_blocks)
+            for i, (offset, stride, _) in enumerate(regions)
+        }

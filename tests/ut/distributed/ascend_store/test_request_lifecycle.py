@@ -31,7 +31,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.kv_offload.utils import assert_scheduler_empty, create_model_runner_output, create_vllm_config
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec, is_prefix_cacheable
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_scheduler, pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
@@ -164,7 +164,10 @@ def cache_layout(request, speculative_method):
 @pytest.fixture
 def devices_and_store(monkeypatch):
     monkeypatch.setattr(MemoryBackend, "payloads", {})
-    monkeypatch.setitem(backend_map, "cpu", {"path": __name__, "name": "MemoryBackend"})
+    # Other suites may load the worker before _mock_deps replaces the backend
+    # package. Register the test backend in each actual consumer's binding.
+    for registry in (backend_map, pool_scheduler.backend_map, pool_worker.backend_map):
+        monkeypatch.setitem(registry, "cpu", {"path": __name__, "name": "MemoryBackend"})
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(pool_worker, "get_pcp_group", lambda: SimpleNamespace(world_size=1))

@@ -127,9 +127,9 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                 else:
                     thread.engine.batch_transfer_sync_read.assert_called_once_with(
                         "192.0.2.1:7777",
-                        [0x1040, 0x2020, 0x3100],
-                        [0x4020, 0x5010, 0x60C0],
-                        [32, 16, 32],
+                        [0x1040, 0x1060, 0x2020, 0x2030, 0x3100],
+                        [0x4020, 0x4040, 0x5010, 0x5020, 0x60C0],
+                        [16, 16, 8, 8, 32],
                     )
                 thread._send_done_recv_signal.assert_called_once_with(remote_request_id, "192.0.2.1", 31002, {})
                 result = thread.get_transfer_results()
