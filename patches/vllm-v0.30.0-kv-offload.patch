@@ -1,0 +1,100 @@
+diff --git a/vllm/v1/simple_kv_offload/manager.py b/vllm/v1/simple_kv_offload/manager.py
+index bc7e6c3a13b4c3452be5d606850e5f708158d61f..5c7781388b496cbb38d77f34bc90ca8f4b98a0a7 100644
+--- a/vllm/v1/simple_kv_offload/manager.py
++++ b/vllm/v1/simple_kv_offload/manager.py
+@@ -18,6 +18,7 @@ from vllm.distributed.kv_events import (
+ )
+ from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
+ from vllm.logger import init_logger
++from vllm.platforms import current_platform
+ from vllm.utils.math_utils import cdiv
+ from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.kv_cache_coordinator import (
+@@ -29,6 +30,7 @@ from vllm.v1.core.kv_cache_utils import (
+     ExternalBlockHash,
+     dcp_world_size_for_kv_cache_spec,
+     generate_block_hash_extra_keys,
++    generate_scheduler_kv_cache_config,
+     get_block_hash,
+     get_group_id,
+     make_block_hash_with_group_id,
+@@ -37,11 +39,11 @@ from vllm.v1.core.kv_cache_utils import (
+ )
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.kv_cache_interface import (
+-    FullAttentionSpec,
+     MambaSpec,
+     SlidingWindowSpec,
+     get_kv_cache_spec_kind,
+     get_kv_cache_spec_sliding_window,
++    is_full_attention_spec,
+ )
+ from vllm.v1.outputs import KVConnectorOutput
+ from vllm.v1.simple_kv_offload.metadata import (
+@@ -169,7 +171,7 @@ class SimpleCPUOffloadScheduler:
+         # Find the full attention kv group for prefix cache matching.
+         self.fa_gidx = -1
+         for g_idx, g in enumerate(self.cpu_kv_cache_config.kv_cache_groups):
+-            if isinstance(g.kv_cache_spec, FullAttentionSpec):
++            if is_full_attention_spec(g.kv_cache_spec):
+                 self.fa_gidx = g_idx
+                 break
+         assert 0 <= self.fa_gidx < len(self.cpu_kv_cache_config.kv_cache_groups)
+@@ -186,8 +188,13 @@ class SimpleCPUOffloadScheduler:
+         use_eagle_block_drop = (
+             spec_config is not None and spec_config.use_eagle_block_drop()
+         )
++        # The allocator keeps per-layer wrapper metadata, while coordinator
++        # managers and retention validation consume representative layer specs.
++        coordinator_config = generate_scheduler_kv_cache_config(
++            [self.cpu_kv_cache_config]
++        )
+         self.cpu_coordinator: KVCacheCoordinator = get_kv_cache_coordinator(
+-            kv_cache_config=self.cpu_kv_cache_config,
++            kv_cache_config=coordinator_config,
+             max_model_len=vllm_config.model_config.max_model_len,
+             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+             use_eagle=use_eagle_block_drop,
+@@ -229,7 +236,7 @@ class SimpleCPUOffloadScheduler:
+         self._cursor: KVCacheBlock | None = None
+         if self._lazy_mode:
+             self._target_free = self._estimate_lazy_target_blocks(
+-                kv_cache_config,
++                coordinator_config,
+                 vllm_config.scheduler_config.max_num_batched_tokens,
+                 self.cp_world_size,
+             )
+@@ -268,6 +275,23 @@ class SimpleCPUOffloadScheduler:
+         # Every KVCacheTensor describes placement within the same backing allocation,
+         # so its size is the total GPU KV cache size.
+         gpu_total_bytes = gpu_config.kv_cache_tensors[0].size
++        if current_platform.device_type == "npu":
++            from vllm_ascend.models.deepseek_v41.cache_config import (
++                is_deepseek_v41_cache,
++            )
++
++            if is_deepseek_v41_cache(gpu_config.kv_cache_groups):
++                # V4.1 slots have independent backing allocations.
++                if not all(
++                    t.offset == 0 and t.layer_stride == 0
++                    for t in gpu_config.kv_cache_tensors
++                ):
++                    raise ValueError(
++                        "DeepSeek V4.1 CPU offload requires each KV cache slot "
++                        "to use an independent backing allocation "
++                        "(offset=0, layer_stride=0)"
++                    )
++                gpu_total_bytes = sum(t.size for t in gpu_config.kv_cache_tensors)
+         num_gpu_blocks = gpu_config.num_blocks
+         num_cpu_blocks = max(1, num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes)
+         # Create CPU kv_cache_tensors mirroring GPU by scaling size proportionally.
+@@ -832,6 +856,9 @@ class SimpleCPUOffloadScheduler:
+             if len(gpu_block_ids) >= num_free:
+                 break
+             group_manager = self.cpu_coordinator.single_type_managers[g]
++            group_spec = self.cpu_kv_cache_config.kv_cache_groups[g].kv_cache_spec
++            if not group_spec.prefix_cacheable:
++                continue
+             if not group_manager.has_positionally_stable_blocks:
+                 continue
+             # FIXME (yifan): handle CPU cache eviction, where
