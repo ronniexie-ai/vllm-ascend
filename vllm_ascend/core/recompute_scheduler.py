@@ -1015,10 +1015,59 @@ class RecomputeScheduler(Scheduler):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        # A speculative decode must produce at least its non-draft token.
+        # An all-placeholder result otherwise leaves every reserved output
+        # slot outstanding and lets async scheduling advance forever.
+        invalid_decode_ids = []
+        scheduled_drafts = getattr(scheduler_output, "scheduled_spec_decode_tokens", {})
+        kv_output = model_runner_output.kv_connector_output
+        if (
+            scheduled_drafts
+            and self.num_sampled_tokens_per_step > 0
+            and not (kv_output and kv_output.invalid_block_ids)
+        ):
+            failed_receives = kv_output.failed_recving if kv_output else None
+            for req_id, draft_ids in scheduled_drafts.items():
+                request = self.requests.get(req_id)
+                row = model_runner_output.req_id_to_index.get(req_id)
+                if (
+                    draft_ids
+                    and request is not None
+                    and request.status == RequestStatus.RUNNING
+                    and request.num_stale_output_tokens == 0
+                    and not (failed_receives and req_id in failed_receives)
+                    and row is not None
+                    and model_runner_output.sampled_token_ids
+                    and not model_runner_output.sampled_token_ids[row]
+                ):
+                    invalid_decode_ids.append(req_id)
         outputs = super().update_from_output(
             scheduler_output,
             model_runner_output,
         )
+        # Use the normal finish path after processing this completed step so
+        # KV blocks still written by an in-flight step retain their fence.
+        invalid_decode_ids = [
+            req_id
+            for req_id in invalid_decode_ids
+            if req_id in self.requests and self.requests[req_id].status == RequestStatus.RUNNING
+        ]
+        for request in self.finish_requests(invalid_decode_ids, RequestStatus.FINISHED_ERROR):
+            logger.error(
+                "Speculative decode produced no valid token for request %s; logit_nans=%s.",
+                request.request_id,
+                (model_runner_output.num_nans_in_logits or {}).get(request.request_id),
+            )
+            outputs.setdefault(request.client_index, EngineCoreOutputs()).outputs.append(
+                EngineCoreOutput(
+                    request_id=request.request_id,
+                    new_token_ids=[],
+                    finish_reason=FinishReason.ERROR,
+                    stop_reason="empty_speculative_output",
+                    events=request.take_events(),
+                    trace_headers=request.trace_headers,
+                )
+            )
         recomputed_by_client: dict[int, list[EngineCoreOutput]] = {}
         for req_info in getattr(scheduler_output, "recomputed_reqs", None) or []:
             logger.warning(

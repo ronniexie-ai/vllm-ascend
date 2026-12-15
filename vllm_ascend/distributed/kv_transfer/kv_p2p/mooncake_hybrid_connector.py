@@ -29,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorTransferResults,
     SupportsHMA,
 )
 from vllm.distributed.parallel_state import (
@@ -57,6 +58,9 @@ from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    reconstruct_shared_pages as _reconstruct_shared_pages,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -101,76 +105,6 @@ class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     local_ip: str = ""
 
 
-@dataclass(frozen=True)
-class _SharedPage:
-    placements: tuple[tuple[str, int], ...]
-    block_stride: int
-
-
-def _reconstruct_shared_pages(
-    kv_cache_config: KVCacheConfig,
-    kv_caches: dict[str, Any],
-) -> list[_SharedPage]:
-    """Rebuild shared physical pages from descriptors and runtime views.
-
-    ``layer_stride == 0`` retains the legacy ``shared_by`` contract: all
-    descriptor layers alias one standalone tensor. For nonzero layer strides,
-    a layer's physical start is ``base + offset + index * layer_stride`` and
-    layers resolving to the same start and block stride share one page. Runtime
-    view addresses can still differ because a layer may start at an inner-page
-    offset.
-    """
-    pages_by_key: dict[tuple[str, int, int], list[tuple[str, int]]] = {}
-    page_strides: dict[tuple[str, int, int], int] = {}
-    for descriptor_idx, descriptor in enumerate(kv_cache_config.kv_cache_tensors):
-        descriptor_layers: list[tuple[str, int, tuple[torch.Tensor, ...]]] = []
-        for layer_idx, layer_name in enumerate(get_kv_cache_tensor_layers(descriptor)):
-            placement_start = descriptor.offset + layer_idx * descriptor.layer_stride
-            descriptor_layers.append(
-                (
-                    layer_name,
-                    placement_start,
-                    as_kv_cache_tensors(kv_caches[layer_name]),
-                )
-            )
-
-        if descriptor.layer_stride == 0:
-            page_base = min(tensor.data_ptr() for _, _, layer_tensors in descriptor_layers for tensor in layer_tensors)
-            page_key = ("shared_by", descriptor_idx, 0)
-            pages_by_key[page_key] = [
-                (
-                    layer_name,
-                    min(tensor.data_ptr() for tensor in layer_tensors) - page_base,
-                )
-                for layer_name, _, layer_tensors in descriptor_layers
-            ]
-            page_strides[page_key] = descriptor.block_stride
-            continue
-
-        descriptor_base = min(
-            min(tensor.data_ptr() for tensor in layer_tensors) - placement_start
-            for _, placement_start, layer_tensors in descriptor_layers
-        )
-        for layer_name, placement_start, layer_tensors in descriptor_layers:
-            layer_start = descriptor_base + placement_start
-            page_key = ("strided", descriptor.block_stride, layer_start)
-            pages_by_key.setdefault(page_key, []).append(
-                (
-                    layer_name,
-                    min(tensor.data_ptr() for tensor in layer_tensors) - layer_start,
-                )
-            )
-            page_strides[page_key] = descriptor.block_stride
-
-    return [
-        _SharedPage(
-            placements=tuple(placements),
-            block_stride=page_strides[page_key],
-        )
-        for page_key, placements in pages_by_key.items()
-    ]
-
-
 @dataclass
 class ReqMeta:
     local_block_ids: BlockIds
@@ -212,6 +146,7 @@ class KVCacheTaskTracker:
 
         self.done_task_lock = threading.Lock()
         self.finished_requests: set[str] = set()
+        self.failed_requests: set[str] = set()
         # Only used in prefill node. Tracks requests whose kv blocks freeing is
         # intentionally delayed. Each entry is a tuple of (request_id,
         # timestamp). If a request remains in this queue for too long, it will
@@ -220,7 +155,17 @@ class KVCacheTaskTracker:
         self.reqs_to_process: set[str] = set()
 
     def add_req_to_process(self, request_id: str):
-        self.reqs_to_process.add(request_id)
+        with self.done_task_lock:
+            self.reqs_to_process.add(request_id)
+
+    def mark_failed(self, request_id: str) -> None:
+        with self.done_task_lock:
+            self.failed_requests.add(request_id)
+
+    def discard_request(self, request_id: str) -> None:
+        with self.done_task_lock:
+            self.reqs_to_process.discard(request_id)
+            self.failed_requests.discard(request_id)
 
     def add_not_transfer_request(self, request_id: str):
         with self.done_task_lock:
@@ -248,12 +193,20 @@ class KVCacheTaskTracker:
         Returns:
             A set of request IDs that have been completed.
         """
+        finished, _ = self.get_and_clear_finished_requests_with_errors()
+        return finished
+
+    def get_and_clear_finished_requests_with_errors(self) -> tuple[set[str], set[str]]:
+        # Publish failure and completion in one snapshot, only after every
+        # read for the request has returned and can no longer write its KV.
         with self.done_task_lock:
             finished_requests = self.finished_requests.copy()
             expired_requests = self._retrieve_expired_requests()
             finished_requests.update(expired_requests)
             self.finished_requests.clear()
-        return finished_requests
+            failed_requests = self.failed_requests & finished_requests
+            self.failed_requests.difference_update(finished_requests)
+        return finished_requests, failed_requests
 
     def add_delayed_request(self, request_id: str, delay_start_time: float):
         """Add a delayed free request."""
@@ -590,6 +543,10 @@ class KVCacheRecvingThread(threading.Thread):
         """
         return self.task_tracker.get_and_clear_finished_requests()
 
+    def get_transfer_results(self) -> KVConnectorTransferResults:
+        finished, failed = self.task_tracker.get_and_clear_finished_requests_with_errors()
+        return KVConnectorTransferResults(finished_recving=finished, failed_recving=failed)
+
     def run(self):
         """Run the thread to handle KV cache transfer requests."""
         self.ready_event.set()
@@ -689,12 +646,17 @@ class KVCacheRecvingThread(threading.Thread):
                 self._transfer_kv_cache_all_groups(req_meta)
             logger.debug("Finished transferring KV cache for request %s.", remote_request_id)
         except Exception:
+            self.task_tracker.mark_failed(request_id)
             logger.exception("Failed to transfer KV cache for request %s.", remote_request_id)
         finally:
             self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
             if self._mark_request_task_done(request_id, all_task_done):
-                if len(req_meta["local_block_ids"]) > 0:
+                if req_meta["local_block_ids"]:
                     self.task_tracker.update_done_task_count(request_id)
+                else:
+                    # A full hit only acknowledges the producer. The request
+                    # never entered the scheduler's remote-receive wait state.
+                    self.task_tracker.discard_request(request_id)
                 with self.proc_not_transfer_request_lock:
                     self.proc_not_transfer_request.pop(remote_request_id, None)
             self.request_queue.task_done()
@@ -725,6 +687,10 @@ class KVCacheRecvingThread(threading.Thread):
         remote_request_id = req_meta["remote_request_id"]
         remote_block_ids = req_meta["remote_block_ids"]
         local_block_ids = req_meta["local_block_ids"]
+        if not local_block_ids:
+            return
+        if len(local_block_ids) != self.hma_group_size or len(remote_block_ids) != self.hma_group_size:
+            raise ValueError("Local and remote KV group counts must match the model layout")
         remote_engine_id = req_meta["remote_engine_id"]
         remote_host = req_meta["remote_host"]
         remote_handshake_port = req_meta["remote_handshake_port"]
@@ -790,7 +756,7 @@ class KVCacheRecvingThread(threading.Thread):
         req_start_time = time.perf_counter()
         src_list, dst_list, length_list = [], [], []
         for i in range(self.hma_group_size):
-            if not remote_block_ids[i] or not local_block_ids[i]:
+            if not local_block_ids[i]:
                 continue
             cur_remote_block_ids = remote_block_ids[i]
             cur_local_block_ids = local_block_ids[i]
@@ -798,6 +764,11 @@ class KVCacheRecvingThread(threading.Thread):
                 cur_remote_block_ids
             ):
                 cur_remote_block_ids = cur_remote_block_ids[-len(cur_local_block_ids) :]
+            if len(cur_remote_block_ids) != len(cur_local_block_ids):
+                raise ValueError(
+                    f"KV group {i}: cannot fill {len(cur_local_block_ids)} local blocks "
+                    f"from {len(cur_remote_block_ids)} remote blocks"
+                )
             grouped_remote_block_ids, grouped_local_block_ids = group_concurrent_contiguous(
                 cur_remote_block_ids, cur_local_block_ids
             )
@@ -1263,6 +1234,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         """Get the finished recving and sending requests."""
         assert self.connector_worker is not None
         return self.connector_worker.get_finished()
+
+    def get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
+        assert self.connector_worker is not None
+        return self.connector_worker.get_transfer_results()
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
@@ -1948,8 +1923,22 @@ class MooncakeConnectorWorker:
             )
         return done_sending, done_recving
 
+    def get_transfer_results(self) -> KVConnectorTransferResults:
+        if self.kv_role == "kv_consumer" and self.kv_recv_thread is not None:
+            return self.kv_recv_thread.get_transfer_results()
+        done_sending, done_recving = self.get_finished()
+        return KVConnectorTransferResults(finished_sending=done_sending, finished_recving=done_recving)
+
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         """Start loading KV blocks from remote engine."""
+        # Register before enqueueing: a cached/tiny read may finish before
+        # add_request returns. Registering afterwards loses its completion.
+        for req_id in metadata.reqs_in_batch:
+            if self.kv_send_thread is not None:
+                self.kv_send_thread.task_tracker.add_req_to_process(req_id)
+            if self.kv_recv_thread is not None:
+                self.kv_recv_thread.task_tracker.add_req_to_process(req_id)
+
         for req_id, meta in metadata.requests.items():
             logger.debug(
                 "start_load_kv for request %s from remote engine %s. "
@@ -2026,12 +2015,6 @@ class MooncakeConnectorWorker:
                         tp_num_need_pulls=tp_num_need_pulls,
                         all_task_done=(i == tp_num_need_pulls * self._prefill_pp_size - 1),
                     )
-
-        for req_id in metadata.reqs_in_batch:
-            if self.kv_send_thread is not None:
-                self.kv_send_thread.task_tracker.add_req_to_process(req_id)
-            if self.kv_recv_thread is not None:
-                self.kv_recv_thread.task_tracker.add_req_to_process(req_id)
 
         if self.kv_send_thread is not None:
             for req_id, delay_start_time in metadata.requests_to_send.items():
@@ -2174,6 +2157,8 @@ def group_concurrent_contiguous(
     src: list[int], dst: list[int]
 ) -> tuple[list[npt.NDArray[np.int64]], list[npt.NDArray[np.int64]]]:
     """Vectorised NumPy implementation."""
+    if len(src) != len(dst):
+        raise ValueError("Source and destination KV block counts must match")
     src_indices: npt.NDArray[np.int64] = np.array(src, dtype=np.int64)
     dst_indices: npt.NDArray[np.int64] = np.array(dst, dtype=np.int64)
 

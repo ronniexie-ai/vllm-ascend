@@ -6,11 +6,11 @@ and only overrides what differs on NPU:
 * ``__init__`` swaps the CUDA copy backend for the NPU one. Step-time
   state (event lists, hwm cursors, pending sets, completed-store map)
   is fully inherited.
-* ``register_kv_caches`` rebuilds block views around two NPU-specific
-  realities: K/V live in *separate* allocations (not stacked under one
-  outer dim) and the runner over-allocates each tensor for 2 MiB
-  alignment, so view sizing must come from tensor shape/stride rather
-  than ``storage.nbytes()``. The CPU mirrors are pinned via plain
+* ``register_kv_caches`` covers separate K/V allocations and every physical
+  page grid in layerwise shared allocations. The runner also over-allocates
+  buffers for 2 MiB alignment, so view sizing comes from the configured
+  placements and tensor strides rather than ``storage.nbytes()``.
+  The CPU mirrors are pinned via plain
   ``torch.zeros(pin_memory=True)`` since ``cudaHostRegister`` is
   CUDA-only, and transfer streams drop the lowest-priority hint that
   ``torch.npu.Stream`` does not yet expose.
@@ -30,6 +30,7 @@ from vllm.logger import logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.simple_kv_offload.worker import SimpleCPUOffloadWorker
 
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import reconstruct_shared_pages
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.simple.copy_backend import (
     NPUDmaCopyBackend,
 )
@@ -84,7 +85,7 @@ class SimpleCPUOffloadNPUWorker(SimpleCPUOffloadWorker):
     ) -> None:
         """Register NPU KV caches and allocate pinned CPU mirrors.
 
-        For every unique storage backing ``kv_caches`` we expose a
+        For every physical page grid backing ``kv_caches`` we expose a
         contiguous ``[num_blocks, block_bytes]`` int8 view. The batch
         memcpy backend then strides blocks uniformly across all such
         sub-tensors in a single ``aclrtMemcpyBatchAsync`` call.
@@ -99,23 +100,27 @@ class SimpleCPUOffloadNPUWorker(SimpleCPUOffloadWorker):
         assert self.kv_cache_config is not None
         num_blocks = self.kv_cache_config.num_blocks
 
-        # Deduplicate by untyped_storage().data_ptr(): a single NPU
-        # allocation may back multiple layers (e.g. shared KV across
-        # tied weights or via aliasing). On Ascend, K and V live in
-        # *separate* allocations, so we must iterate every sub-tensor
-        # — taking only ``value[0]`` would silently drop the V cache.
-        unique_caches: dict[str, torch.Tensor] = {}
-        seen_ptrs: set[int] = set()
-        for layer_name, value in kv_caches.items():
-            for sub_idx, tensor in enumerate(_flatten_kv_value(value)):
-                storage = tensor.untyped_storage()
-                ptr = storage.data_ptr()
-                if ptr in seen_ptrs:
-                    continue
-                seen_ptrs.add(ptr)
+        descriptors = getattr(self.kv_cache_config, "kv_cache_tensors", ())
+        if any(getattr(descriptor, "layer_stride", 0) > 0 for descriptor in descriptors):
+            # Layerwise plans place many independent page grids in one
+            # allocation. Storage-only deduplication would save only the
+            # first grid and leave every other layer unrestored on a hit.
+            unique_caches = self._build_configured_block_views(kv_caches, num_blocks)
+        else:
+            # Legacy layouts use separate allocations for K/V or alias one
+            # complete tensor. Preserve their existing block-view contract.
+            unique_caches = {}
+            seen_ptrs: set[int] = set()
+            for layer_name, value in kv_caches.items():
+                for sub_idx, tensor in enumerate(_flatten_kv_value(value)):
+                    storage = tensor.untyped_storage()
+                    ptr = storage.data_ptr()
+                    if ptr in seen_ptrs:
+                        continue
+                    seen_ptrs.add(ptr)
 
-                key = layer_name if sub_idx == 0 else f"{layer_name}.{sub_idx}"
-                unique_caches.update(self._build_block_views(key, tensor, num_blocks))
+                    key = layer_name if sub_idx == 0 else f"{layer_name}.{sub_idx}"
+                    unique_caches.update(self._build_block_views(key, tensor, num_blocks))
 
         per_tensor_bpb = [t.stride(0) * t.element_size() for t in unique_caches.values()]
         total_bytes_per_block = sum(per_tensor_bpb)
@@ -162,6 +167,42 @@ class SimpleCPUOffloadNPUWorker(SimpleCPUOffloadWorker):
             self.load_stream,
             self.store_stream,
         )
+
+    def _build_configured_block_views(
+        self,
+        kv_caches: dict[str, torch.Tensor | tuple | list],
+        num_blocks: int,
+    ) -> dict[str, torch.Tensor]:
+        """Expose every planned page, merging only actual page aliases.
+
+        Inner views such as indexer K and scale share a padded page. Starting
+        a full-page copy at the scale view would cross into the next block,
+        so resolve the page base from descriptor placements before viewing it.
+        """
+        assert self.kv_cache_config is not None
+        views: dict[str, torch.Tensor] = {}
+        seen_pages: set[tuple[int, int, int]] = set()
+        for page in reconstruct_shared_pages(self.kv_cache_config, kv_caches):
+            layer_name, placement_offset = page.placements[0]
+            tensor = min(_flatten_kv_value(kv_caches[layer_name]), key=lambda value: value.data_ptr())
+            page_base = tensor.data_ptr() - placement_offset
+            for name, offset in page.placements:
+                view_base = min(value.data_ptr() for value in _flatten_kv_value(kv_caches[name])) - offset
+                if view_base != page_base:
+                    raise ValueError(f"KV page aliases have inconsistent backing addresses: {page.placements}")
+            storage = tensor.untyped_storage()
+            storage_offset = page_base - storage.data_ptr()
+            page_size = page.block_stride
+            if page_size <= 0 or storage_offset < 0 or storage_offset + num_blocks * page_size > storage.nbytes():
+                raise ValueError(f"Configured KV page grid exceeds its backing allocation: {page.placements}")
+            page_key = (storage.data_ptr(), storage_offset, page_size)
+            if page_key in seen_pages:
+                continue
+            seen_pages.add(page_key)
+            views[f"physical_page.{len(views)}"] = torch.empty(0, dtype=torch.int8, device=tensor.device).set_(
+                storage, storage_offset, (num_blocks, page_size), (page_size, 1)
+            )
+        return views
 
     def get_finished(
         self,

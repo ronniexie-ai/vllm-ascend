@@ -28,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import
     MooncakeConnectorScheduler,
     MooncakeConnectorWorker,
     _reconstruct_shared_pages,
+    group_concurrent_contiguous,
 )
 
 
@@ -89,7 +90,7 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         thread.engine = MagicMock()
         thread._send_done_recv_signal = MagicMock()
 
-        for outcome in ("success", "empty", "failure"):
+        for outcome in ("success", "empty", "failure", "missing_group", "short_group", "full_hit"):
             with self.subTest(outcome=outcome):
                 request_id = f"decode-{outcome}"
                 remote_request_id = f"prefill-{outcome}"
@@ -100,8 +101,12 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                 thread.add_request(
                     request_id=request_id,
                     remote_request_id=remote_request_id,
-                    local_block_ids=([], []) if outcome == "empty" else ([2, 3], [4]),
-                    remote_block_ids=([1, 2], [3]),
+                    local_block_ids=[]
+                    if outcome == "full_hit"
+                    else (([], []) if outcome == "empty" else ([2, 3], [4])),
+                    remote_block_ids=([], [3])
+                    if outcome == "missing_group"
+                    else (([1], [3]) if outcome == "short_group" else ([1, 2], [3])),
                     remote_engine_id="prefill",
                     remote_host="192.0.2.1",
                     remote_handshake_port=31002,
@@ -115,8 +120,9 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                     "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.logger.exception"
                 ) as log_exception:
                     thread._handle_request(req_meta)
-                self.assertEqual(log_exception.call_count, int(outcome == "failure"))
-                if outcome == "empty":
+                failed = outcome in ("failure", "missing_group", "short_group")
+                self.assertEqual(log_exception.call_count, int(failed))
+                if outcome in ("empty", "missing_group", "short_group", "full_hit"):
                     thread.engine.batch_transfer_sync_read.assert_not_called()
                 else:
                     thread.engine.batch_transfer_sync_read.assert_called_once_with(
@@ -126,13 +132,70 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                         [32, 16, 32],
                     )
                 thread._send_done_recv_signal.assert_called_once_with(remote_request_id, "192.0.2.1", 31002, {})
-                self.assertEqual(thread.get_and_clear_finished_requests(), {request_id})
+                result = thread.get_transfer_results()
+                self.assertEqual(result.finished_recving, set() if outcome == "full_hit" else {request_id})
+                self.assertEqual(result.failed_recving, {request_id} if failed else set())
                 self.assertEqual(thread.get_and_clear_finished_requests(), set())
                 self.assertFalse(thread.task_tracker.reqs_to_process)
                 self.assertFalse(thread.request_task_counts)
                 self.assertFalse(thread.finished_request_markers)
                 self.assertFalse(thread.proc_not_transfer_request)
                 self.assertEqual(thread.request_queue.unfinished_tasks, 0)
+
+    def test_receive_failure_is_reported_with_completion(self):
+        thread = self._make_thread()
+        self.addCleanup(thread.executor.shutdown, wait=True)
+        thread.use_hybrid = True
+        thread.task_tracker = KVCacheTaskTracker()
+        thread.request_queue = queue.Queue()
+        thread.proc_not_transfer_request = {}
+        thread.proc_not_transfer_request_lock = threading.Lock()
+        thread._send_done_signal_to_free_remote_port = MagicMock()
+        thread._send_done_recv_signal = MagicMock()
+        thread._transfer_kv_cache_all_groups = MagicMock(side_effect=RuntimeError("read failed"))
+        thread.task_tracker.add_req_to_process("failed")
+        thread.add_request("failed", "remote", ([2],), ([3],), "prefill", "unused", 1, 0, 1, all_task_done=True)
+        meta = thread.request_queue.get_nowait()
+        thread._mark_request_task_submitted(meta)
+        thread._handle_request(meta)
+        results = thread.get_transfer_results()
+        self.assertEqual(results.finished_recving, {"failed"})
+        self.assertEqual(results.failed_recving, {"failed"})
+        self.assertEqual(thread.get_transfer_results().failed_recving, set())
+
+    def test_failure_waits_for_all_peer_reads_before_release(self):
+        thread = self._make_thread()
+        self.addCleanup(thread.executor.shutdown, wait=True)
+        thread.use_hybrid = True
+        thread.task_tracker = KVCacheTaskTracker()
+        thread.request_queue = queue.Queue()
+        thread.proc_not_transfer_request = {}
+        thread.proc_not_transfer_request_lock = threading.Lock()
+        thread._send_done_signal_to_free_remote_port = MagicMock()
+        thread._send_done_recv_signal = MagicMock()
+        thread._transfer_kv_cache_all_groups = MagicMock(side_effect=[RuntimeError("peer failed"), None])
+        thread.task_tracker.add_req_to_process("multi")
+        metas = []
+        for offset in range(2):
+            thread.add_request(
+                "multi", "remote", ([2],), ([3],), "prefill", "unused", offset, offset, 2, all_task_done=(offset == 1)
+            )
+            meta = thread.request_queue.get_nowait()
+            thread._mark_request_task_submitted(meta)
+            metas.append(meta)
+        thread._handle_request(metas[0])
+        partial = thread.get_transfer_results()
+        self.assertFalse(partial.finished_recving)
+        self.assertFalse(partial.failed_recving)
+        thread._handle_request(metas[1])
+        done = thread.get_transfer_results()
+        self.assertEqual(done.finished_recving, {"multi"})
+        self.assertEqual(done.failed_recving, {"multi"})
+
+    def test_mismatched_transfer_blocks_are_rejected(self):
+        for src, dst in [([1], [2, 3]), ([1, 2], [3]), ([], [4])]:
+            with self.subTest(src=src, dst=dst), self.assertRaises(ValueError):
+                group_concurrent_contiguous(src, dst)
 
     def test_executor_workers_bind_kv_cache_device_before_handling_requests(self):
         expected_device_index = 5
@@ -409,6 +472,36 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
             else:
                 worker.kv_recv_thread = MagicMock()
         return worker
+
+    def test_immediate_receive_completion_is_not_lost(self):
+        for use_mamba in (False, True):
+            with self.subTest(use_mamba=use_mamba):
+                decoder = self._make_worker(2, 2, 0, 1, 0, 0, use_mamba, "kv_consumer")
+                tracker = KVCacheTaskTracker()
+                decoder.kv_recv_thread.task_tracker = tracker
+                # Deterministically finish before add_request returns, as can
+                # happen on a tiny suffix or a full prefix hit.
+                decoder.kv_recv_thread.add_request.side_effect = lambda tracker=tracker, **kwargs: (
+                    tracker.update_done_task_count(kwargs["request_id"])
+                )
+                metadata = MooncakeConnectorMetadata()
+                metadata.add_new_req(
+                    "fast",
+                    ([20], [40]),
+                    1,
+                    {
+                        "remote_block_ids": ([10], [30]),
+                        "remote_engine_id": "prefill",
+                        "remote_request_id": "remote",
+                        "remote_host": "127.0.0.1",
+                        "remote_port": 31000,
+                        "remote_ptp_size": 2,
+                    },
+                )
+                metadata.reqs_in_batch = {"fast"}
+                decoder.start_load_kv(metadata)
+                self.assertEqual(tracker.get_and_clear_finished_requests(), {"fast"})
+                self.assertFalse(tracker.reqs_to_process)
 
     def test_start_load_kv_replica_routing_and_completion(self):
         cases = [
