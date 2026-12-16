@@ -15,10 +15,19 @@ pytest.importorskip(
 
 import torch
 import torch_npu
-from vllm.config import set_current_vllm_config
+from vllm import SamplingParams
+from vllm.config import KVTransferConfig, set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.kv_cache_interface import CircularBufferSpec
+from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import Request
 
 from tests.deepseek_v41_utils import (
     allocate_cache_views,
@@ -30,6 +39,8 @@ from tests.deepseek_v41_utils import (
     select_candidate_blocks,
     select_index_topk,
 )
+from tests.ut.kv_offload.utils import create_vllm_config
+from tests.ut.simple_kv_offload.test_shared_storage_offload import dma_runtime  # noqa: F401
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.attention.dsa_v41 import (
@@ -44,6 +55,10 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
     get_storage_block_size,
+    register_ascend_kv_cache_specs,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.simple.simple_cpu_offload_connector import (
+    AscendSimpleCPUOffloadConnector,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_kv_cache_config,
@@ -1699,3 +1714,187 @@ def test_dspark_v41_noncausal_metadata_preserves_full_visible_block(runtime, mon
     torch.testing.assert_close(local.ori_sparse_indices, full.ori_sparse_indices[rank : rank + 1])
     assert local.seq_lens.tolist() == ([first_seq_len, 0] if rank < 3 else [0, 0])
     assert local.ori_mask_mode == 0
+
+
+@pytest.mark.usefixtures("dma_runtime")
+@pytest.mark.parametrize("retention", [None, 0, 128])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_real_v41_plan_initializes_and_roundtrips_every_physical_slot(runtime, retention, reverse):
+    register_all_kvcache_specs(None)
+    register_ascend_kv_cache_specs()
+    groups = make_cache_groups(group_cache_specs(collect_specs(runtime)))
+    per_block = get_deepseek_v41_pool_bytes_per_block(groups)
+    runtime.cache_config.prefix_cache_retention_interval = retention
+    plan = get_deepseek_v41_kv_cache_config(runtime, groups, per_block * 8)
+    assert len(plan.kv_cache_groups) == 12
+    vconfig = create_vllm_config(block_size=64, max_num_batched_tokens=256)
+    vconfig.kv_transfer_config = KVTransferConfig(
+        kv_connector="SimpleCPUOffloadConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use_per_rank": per_block * 16},
+    )
+    scheduler_connector = AscendSimpleCPUOffloadConnector(vconfig, KVConnectorRole.SCHEDULER, plan)
+    scheduler = scheduler_connector.scheduler_manager
+    assert scheduler.fa_gidx == 0
+    assert scheduler.cpu_coordinator.retention_interval == retention
+    raw, caches = allocate_cache_views(plan)
+    for i, backing in enumerate(raw):
+        backing.copy_(((torch.arange(backing.numel()) + i * 37) % 256).to(backing.dtype))
+    saved = [backing.clone().view(8, -1) for backing in raw]
+    if reverse:
+        caches = {
+            name: tuple(reversed(value)) if isinstance(value, tuple) else value
+            for name, value in reversed(list(caches.items()))
+        }
+    worker_connector = AscendSimpleCPUOffloadConnector(vconfig, KVConnectorRole.WORKER, plan)
+    worker = worker_connector.worker_handler
+    try:
+        worker_connector.register_kv_caches(caches)
+        assert worker.num_cpu_blocks == scheduler.num_cpu_blocks == 16
+        assert len(worker.gpu_kv_caches) == len(raw) == 4
+        worker._backend.launch_copy([0, 7], [14, 15], True, 1, worker._store_events)
+        worker._flush_and_sync_all()
+        for backing in raw:
+            backing.fill_(99)
+        worker._backend.launch_copy([14, 15], [7, 0], False, 1, worker._load_events)
+        worker._flush_and_sync_all()
+        for backing, original in zip(raw, saved, strict=True):
+            expected = torch.full_like(original, 99)
+            expected[[7, 0]] = original[[0, 7]]
+            assert torch.equal(backing.view_as(expected), expected)
+        assert not worker._backend._keep_alive
+    finally:
+        worker._backend.shutdown()
+
+
+@pytest.mark.usefixtures("dma_runtime")
+@pytest.mark.parametrize("retention", [None, 0, 128])
+@pytest.mark.parametrize("prefix_blocks", [1, 2, 3, 4])
+def test_real_v41_request_store_hit_load_keeps_group_identity(retention, prefix_blocks):
+    register_all_kvcache_specs(None)
+    register_ascend_kv_cache_specs()
+    init_none_hash(sha256)
+    prefix_tokens = prefix_blocks * 64
+    plan = make_cache_config(64, block_size=64, head_size=8, index_size=4)
+    plan.prefix_cache_retention_interval = retention
+    per_block = sum(t.block_stride for t in plan.kv_cache_tensors)
+    config = create_vllm_config(
+        block_size=64,
+        max_num_batched_tokens=256,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"cpu_bytes_to_use_per_rank": 128 * per_block},
+        ),
+    )
+    scheduler = AscendSimpleCPUOffloadConnector(config, KVConnectorRole.SCHEDULER, plan).scheduler_manager
+    connector = AscendSimpleCPUOffloadConnector(config, KVConnectorRole.WORKER, plan)
+    worker = connector.worker_handler
+    manager = KVCacheManager(
+        generate_scheduler_kv_cache_config([plan]),
+        max_model_len=2048,
+        enable_caching=True,
+        scheduler_block_size=64,
+        hash_block_size=64,
+    )
+    scheduler.bind_gpu_block_pool(manager.block_pool)
+    raw, caches = allocate_cache_views(plan)
+    pages = [backing.view(64, -1) for backing in raw]
+
+    def pattern(slot, width, group, position):
+        return ((torch.arange(width) + slot * 31 + group * 17 + position * 7) % 256).to(torch.uint8)
+
+    def request(name):
+        return Request(
+            request_id=name,
+            prompt_token_ids=list(range(prefix_tokens + 1)),
+            sampling_params=SamplingParams(max_tokens=8),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(64, sha256),
+        )
+
+    def output(req, blocks, count):
+        return SchedulerOutput(
+            scheduled_new_reqs=[
+                NewRequestData(
+                    req_id=req.request_id,
+                    prompt_token_ids=req.prompt_token_ids,
+                    mm_features=[],
+                    sampling_params=req.sampling_params,
+                    pooling_params=None,
+                    block_ids=blocks,
+                    num_computed_tokens=0,
+                    lora_request=None,
+                )
+            ],
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
+            num_scheduled_tokens={req.request_id: count},
+            total_num_scheduled_tokens=count,
+            scheduled_spec_decode_tokens={},
+            scheduled_encoder_inputs={},
+            num_common_prefix_blocks=[],
+            preempted_req_ids=set(),
+            finished_req_ids=set(),
+            free_encoder_mm_hashes=[],
+        )
+
+    try:
+        connector.register_kv_caches(caches)
+        first = request("source-中文")
+        assert manager.allocate_slots(first, prefix_tokens) is not None
+        first.num_computed_tokens = prefix_tokens
+        manager.cache_blocks(first, prefix_tokens)
+        blocks = manager.get_blocks(first.request_id)
+        for group_id, group in enumerate(blocks.blocks):
+            for pos, block in enumerate(group):
+                if not block.is_null:
+                    for slot, grid in enumerate(pages):
+                        grid[block.block_id] = pattern(slot, grid.shape[1], group_id, pos)
+        scheduler.update_state_after_alloc(first, blocks, num_external_tokens=0)
+        meta = scheduler.build_connector_meta(output(first, blocks.get_block_ids(), prefix_tokens))
+        assert meta.store_gpu_blocks
+        private_ids = {
+            block.block_id
+            for gid, group in enumerate(blocks.blocks)
+            if not plan.kv_cache_groups[gid].kv_cache_spec.prefix_cacheable
+            for block in group
+        }
+        assert private_ids.isdisjoint(meta.store_gpu_blocks)
+        worker.bind_connector_metadata(meta)
+        worker.wait_for_save()
+        worker._flush_and_sync_all()
+        worker.get_finished(set())
+        scheduler.update_connector_output(
+            KVConnectorOutput(kv_connector_worker_meta=worker.build_connector_worker_meta())
+        )
+        worker.clear_connector_metadata()
+        manager.free(first)
+        assert manager.block_pool.reset_prefix_cache()
+        for backing in raw:
+            backing.fill_(99)
+        second = request("restored-😀")
+        hit, asynchronous = scheduler.get_num_new_matched_tokens(second, 0)
+        assert hit == prefix_tokens and asynchronous
+        assert manager.allocate_slots(second, 1, num_external_computed_tokens=hit, delay_cache_blocks=True) is not None
+        target = manager.get_blocks(second.request_id)
+        scheduler.update_state_after_alloc(second, target, num_external_tokens=hit)
+        load = scheduler.build_connector_meta(output(second, target.get_block_ids(), 1))
+        worker.bind_connector_metadata(load)
+        worker.start_load_kv()
+        worker._flush_and_sync_all()
+        _, completed = worker.get_finished(set())
+        assert completed == {second.request_id}
+        scheduler.update_connector_output(KVConnectorOutput(finished_recving=completed))
+        expected = [torch.full_like(grid, 99) for grid in pages]
+        loaded = set(load.load_gpu_blocks)
+        for gid, group in enumerate(target.blocks):
+            for pos, block in enumerate(group):
+                if not block.is_null and block.block_id in loaded:
+                    assert plan.kv_cache_groups[gid].kv_cache_spec.prefix_cacheable
+                    for slot, grid in enumerate(expected):
+                        grid[block.block_id] = pattern(slot, grid.shape[1], gid, pos)
+        for actual, wanted in zip(pages, expected, strict=True):
+            assert torch.equal(actual, wanted)
+        assert not worker._backend._keep_alive
+    finally:
+        worker._backend.shutdown()

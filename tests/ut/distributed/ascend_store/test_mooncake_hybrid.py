@@ -496,6 +496,7 @@ class TestMooncakeHybrid(unittest.TestCase):
 
     def test_shared_coordinator_requires_reachable_state_in_all_groups(self):
         group_config = SimpleNamespace(
+            prefix_cache_retention_interval=None,
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     ["model.layers.0.kv"],
@@ -511,7 +512,7 @@ class TestMooncakeHybrid(unittest.TestCase):
                         dtype="uint8",
                     ),
                 ),
-            ]
+            ],
         )
         config = scheduler_tests.make_config(block_size=32)
         config.cache_config.prefix_match_unit = 16

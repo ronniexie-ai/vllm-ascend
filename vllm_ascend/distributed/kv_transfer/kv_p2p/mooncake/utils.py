@@ -62,6 +62,76 @@ def as_kv_cache_tensors(cache_or_caches: Any) -> tuple[torch.Tensor, ...]:
     )
 
 
+@dataclass(frozen=True)
+class KVCachePhysicalPage:
+    placements: tuple[tuple[str, int], ...]
+    block_stride: int
+
+
+def reconstruct_shared_pages(
+    kv_cache_config: "KVCacheConfig",
+    kv_caches: dict[str, Any],
+) -> list[KVCachePhysicalPage]:
+    """Rebuild shared physical pages from descriptors and runtime views.
+
+    ``layer_stride == 0`` retains the legacy ``shared_by`` contract: all
+    descriptor layers alias one standalone tensor. For nonzero layer strides,
+    a layer's physical start is ``base + offset + index * layer_stride`` and
+    layers resolving to the same start and block stride share one page. Runtime
+    view addresses can still differ because a layer may start at an inner-page
+    offset.
+    """
+    pages_by_key: dict[tuple[str, int, int], list[tuple[str, int]]] = {}
+    page_strides: dict[tuple[str, int, int], int] = {}
+    for descriptor_idx, descriptor in enumerate(kv_cache_config.kv_cache_tensors):
+        descriptor_layers: list[tuple[str, int, tuple[torch.Tensor, ...]]] = []
+        for layer_idx, layer_name in enumerate(get_kv_cache_tensor_layers(descriptor)):
+            placement_start = descriptor.offset + layer_idx * descriptor.layer_stride
+            descriptor_layers.append(
+                (
+                    layer_name,
+                    placement_start,
+                    as_kv_cache_tensors(kv_caches[layer_name]),
+                )
+            )
+
+        if descriptor.layer_stride == 0:
+            page_base = min(tensor.data_ptr() for _, _, layer_tensors in descriptor_layers for tensor in layer_tensors)
+            page_key = ("shared_by", descriptor_idx, 0)
+            pages_by_key[page_key] = [
+                (
+                    layer_name,
+                    min(tensor.data_ptr() for tensor in layer_tensors) - page_base,
+                )
+                for layer_name, _, layer_tensors in descriptor_layers
+            ]
+            page_strides[page_key] = descriptor.block_stride
+            continue
+
+        descriptor_base = min(
+            min(tensor.data_ptr() for tensor in layer_tensors) - placement_start
+            for _, placement_start, layer_tensors in descriptor_layers
+        )
+        for layer_name, placement_start, layer_tensors in descriptor_layers:
+            layer_start = descriptor_base + placement_start
+            page_key = ("strided", descriptor.block_stride, layer_start)
+            pages_by_key.setdefault(page_key, []).append(
+                (
+                    layer_name,
+                    min(tensor.data_ptr() for tensor in layer_tensors) - layer_start,
+                )
+            )
+            page_strides[page_key] = descriptor.block_stride
+
+    return [
+        KVCachePhysicalPage(
+            placements=tuple(placements),
+            block_stride=page_strides[page_key],
+        )
+        for page_key, placements in pages_by_key.items()
+    ]
+
+
 def _get_storage_nbytes(tensor: torch.Tensor) -> int:
     """Return the byte size of the allocation backing tensor."""
     try:

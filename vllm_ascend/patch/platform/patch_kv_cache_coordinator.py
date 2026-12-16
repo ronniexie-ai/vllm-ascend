@@ -5,7 +5,6 @@ from collections.abc import Mapping
 from math import lcm
 
 import vllm
-import vllm.envs as envs_vllm
 import vllm.v1.core.kv_cache_coordinator as vllm_kv_cache_coordinator
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
@@ -30,6 +29,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     UniformTypeKVCacheSpecs,
+    is_full_attention_spec,
 )
 
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
@@ -135,7 +135,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         # behavior. The scheduler always supplies the real value at runtime.
         token_budget = _select_kv_token_budget(max_model_len, max_in_flight_tokens)
         self.max_in_flight_tokens = token_budget
-        self.retention_interval = getattr(envs_vllm, "VLLM_PREFIX_CACHE_RETENTION_INTERVAL", None)
+        self.retention_interval = kv_cache_config.prefix_cache_retention_interval
         validate_retention_interval = getattr(
             vllm_kv_cache_coordinator,
             "_validate_prefix_cache_retention_interval",
@@ -165,9 +165,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         # cached state writes, collapsing hybrid prefix-cache hits to 0.
         if use_eagle and not self.eagle_group_ids:
             self.eagle_group_ids = {
-                i
-                for i, g in enumerate(kv_cache_config.kv_cache_groups)
-                if isinstance(g.kv_cache_spec, FullAttentionSpec)
+                i for i, g in enumerate(kv_cache_config.kv_cache_groups) if is_full_attention_spec(g.kv_cache_spec)
             }
 
         extra_mgr_kwargs: dict = {"scheduler_block_size": scheduler_block_size}
@@ -186,6 +184,9 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        # The simple-CPU-offload connector reads this off the coordinator; the
+        # upstream constructor sets it, so this override has to as well.
+        self.group_block_sizes = tuple(manager.block_size for manager in self.single_type_managers)
         # vLLM #53614 aligns exported Mamba checkpoints with EAGLE replay.
         if use_eagle:
             for manager in self.single_type_managers:

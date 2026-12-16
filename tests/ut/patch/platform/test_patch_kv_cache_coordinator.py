@@ -43,6 +43,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
+    UniformTypeKVCacheSpecs,
 )
 
 from vllm_ascend.patch.platform import patch_kv_cache_coordinator as mod
@@ -79,23 +80,26 @@ class _FakeBlockPool:
 class _FakeFAManager:
     def __init__(self, **kwargs):
         self.use_eagle = False
+        self.block_size = kwargs["kv_cache_spec"].block_size
 
 
 class _FakeMambaManager:
     def __init__(self, **kwargs):
         self.use_eagle = False
+        self.block_size = kwargs["kv_cache_spec"].block_size
 
 
 def _fake_manager_factory(**kwargs):
     spec = kwargs["kv_cache_spec"]
     if isinstance(spec, MambaSpec):
-        return _FakeMambaManager()
-    return _FakeFAManager()
+        return _FakeMambaManager(**kwargs)
+    return _FakeFAManager(**kwargs)
 
 
-def _hybrid_config(*, mamba_eagle: bool = False) -> KVCacheConfig:
+def _hybrid_config(*, mamba_eagle: bool = False, uniform_fa: bool = False) -> KVCacheConfig:
+    fa_spec = UniformTypeKVCacheSpecs.from_specs({"fa-layer": FA_SPEC}) if uniform_fa else FA_SPEC
     groups = [
-        KVCacheGroupSpec(["fa-layer"], FA_SPEC, False),
+        KVCacheGroupSpec(["fa-layer"], fa_spec, False),
         KVCacheGroupSpec(["mamba-layer"], MAMBA_SPEC, mamba_eagle),
     ]
     return KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups)
@@ -107,10 +111,11 @@ def _make_coordinator(
     use_eagle: bool,
     kv_transfer_config=None,
     mamba_eagle: bool = False,
+    uniform_fa: bool = False,
 ):
     monkeypatch.setattr(mod, "BlockPool", _FakeBlockPool)
     monkeypatch.setattr(mod, "get_manager_for_kv_cache_spec", _fake_manager_factory)
-    kv_cache_config = _hybrid_config(mamba_eagle=mamba_eagle)
+    kv_cache_config = _hybrid_config(mamba_eagle=mamba_eagle, uniform_fa=uniform_fa)
     # The kv-transfer config is attached by the
     # get_kv_cache_config_from_groups builder in real engine startup.
     kv_cache_config.kv_transfer_config = kv_transfer_config
@@ -135,7 +140,15 @@ def test_eagle_fallback_flags_only_full_attention_group(monkeypatch):
     coordinator = _make_coordinator(monkeypatch, use_eagle=True)
     # Only the FA group is flagged; the mamba group stays out.
     assert coordinator.eagle_group_ids == {0}
+    assert coordinator.group_block_sizes == (128, 1536)
     # Bit propagation after verify_and_split: FA manager eagle, mamba not.
+    assert coordinator.single_type_managers[0].use_eagle is True
+    assert coordinator.single_type_managers[1].use_eagle is False
+
+
+def test_eagle_fallback_unwraps_uniform_full_attention_group(monkeypatch):
+    coordinator = _make_coordinator(monkeypatch, use_eagle=True, uniform_fa=True)
+    assert coordinator.eagle_group_ids == {0}
     assert coordinator.single_type_managers[0].use_eagle is True
     assert coordinator.single_type_managers[1].use_eagle is False
 

@@ -879,7 +879,7 @@ class KVPoolWorker:
         speculative_config = getattr(vllm_config, "speculative_config", None)
         use_eagle_fn = getattr(speculative_config, "use_eagle", None)
         use_eagle = bool(use_eagle_fn()) if callable(use_eagle_fn) else False
-        retention_interval = getattr(envs, "VLLM_PREFIX_CACHE_RETENTION_INTERVAL", None)
+        retention_interval = self.kv_cache_config.prefix_cache_retention_interval
         if not isinstance(retention_interval, int):
             retention_interval = None
         return AscendStoreCoordinator(
