@@ -98,3 +98,363 @@ index bc7e6c3a13b4c3452be5d606850e5f708158d61f..5c7781388b496cbb38d77f34bc90ca8f
              if not group_manager.has_positionally_stable_blocks:
                  continue
              # FIXME (yifan): handle CPU cache eviction, where
+diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
+index 061c825fc895e7b3e8e09229721da46dc0f9853f..129dd2ab407cea9a6fd6b0aa7800604658e6a526 100644
+--- a/tests/v1/core/test_scheduler.py
++++ b/tests/v1/core/test_scheduler.py
+@@ -6617,3 +6617,186 @@ def test_update_draft_token_ids_in_output_strips_padding():
+         -1,
+     ]
+     assert scheduler_output.num_invalid_spec_tokens == {request.request_id: 2}
++
++
++def test_async_load_full_sequence_must_fit_respects_reserved_blocks():
++    """When scheduler_reserve_full_isl=True, allocate_slots must subtract
++    reserved_blocks in its full_sequence_must_fit check as well, preventing
++    concurrent async KV loads from overcommitting HBM."""
++    BLOCK_SIZE = 16
++    A_TOKENS = BLOCK_SIZE * 6  # 6 blocks total (4 external + 2 remaining)
++    B_TOKENS = BLOCK_SIZE * 6  # 6 blocks total (3 external + 3 remaining)
++    NUM_BLOCKS = 11  # 10 usable: A takes 4 + reserves 2 (6 total), leaving 4 free-reserved.
++    # B full sequence (6) > available (10 - 4 - 2 = 4), so B must NOT be admitted
++    # even though B external (3) <= 4 and B full (6) <= raw free (6).
++
++    scheduler = create_scheduler(
++        block_size=BLOCK_SIZE,
++        num_blocks=NUM_BLOCKS,
++        max_num_seqs=4,
++        max_num_batched_tokens=A_TOKENS * 2,
++        use_kv_connector=mock_kv(matched_tokens=BLOCK_SIZE * 3, is_async=True),
++    )
++    scheduler.scheduler_reserve_full_isl = True
++
++    [a] = create_requests(
++        num_requests=1, num_tokens=A_TOKENS, block_size=BLOCK_SIZE, req_ids=["a"]
++    )
++    [b] = create_requests(
++        num_requests=1, num_tokens=B_TOKENS, block_size=BLOCK_SIZE, req_ids=["b"]
++    )
++    scheduler.add_request(a)
++    scheduler.add_request(b)
++
++    scheduler.schedule()
++    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
++    # Without subtracting reserved_blocks in full_sequence_must_fit, B would
++    # also be admitted (6 <= 7 raw free and 3 <= 7 - 3 = 4) and wedge with A.
++    assert b.status == RequestStatus.WAITING
++
++
++def test_async_load_reservation_accounts_for_lookahead_tokens():
++    """_request_remaining_blocks must include num_lookahead_tokens so
++    speculative decoding lookahead slots are reserved for in-flight prefills."""
++    BLOCK_SIZE = 16
++    # A has 4 full blocks (64 tokens) already loaded externally; with 3
++    # speculative lookahead tokens, resuming A needs 1 extra block (ceil(67/16)=5).
++    A_TOKENS = BLOCK_SIZE * 4
++    MATCHED_TOKENS = BLOCK_SIZE * 4 - 1  # leaves 1 token to compute -> 64 total + 3 lookahead
++    NUM_BLOCKS = 9  # 8 usable: A uses 4 blocks, needs 1 lookahead block (5 total)
++
++    scheduler = create_scheduler(
++        block_size=BLOCK_SIZE,
++        num_blocks=NUM_BLOCKS,
++        max_num_seqs=4,
++        max_num_batched_tokens=A_TOKENS * 2,
++        use_kv_connector=mock_kv(matched_tokens=BLOCK_SIZE * 3, is_async=True),
++    )
++    # Simulate draft-model speculative decoding (e.g., dspark/eagle/mtp).
++    scheduler.num_lookahead_tokens = 3
++    [a] = create_requests(
++        num_requests=1, num_tokens=A_TOKENS, block_size=BLOCK_SIZE, req_ids=["a"]
++    )
++    scheduler.add_request(a)
++    scheduler.schedule()
++    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
++    # A loaded 3 blocks (48 tokens); remaining to reach 64 + 3 lookahead = 67
++    # requires ceil(67/16) - 3 = 5 - 3 = 2 blocks (not just 4 - 3 = 1).
++    assert scheduler._request_remaining_blocks(a) == 2
++
++
++def test_skipped_waiting_capacity_deadlock_recovery():
++    """If multiple completed-load requests end up pinning the KV cache in
++    skipped_waiting while running is empty, the scheduler must evict the tail
++    completed-load request back to waiting (never touching still-in-flight
++    WAITING_FOR_REMOTE_KVS requests) so the head request can run."""
++    BLOCK_SIZE = 16
++    REQ_TOKENS = BLOCK_SIZE * 6  # 6 blocks needed to run full sequence
++    MATCHED_TOKENS = BLOCK_SIZE * 4  # 4 blocks loaded asynchronously
++    NUM_BLOCKS = 11  # 10 usable: both A and B can hold 4 blocks (8 total), leaving 2 free
++
++    scheduler = create_scheduler(
++        block_size=BLOCK_SIZE,
++        num_blocks=NUM_BLOCKS,
++        max_num_seqs=4,
++        max_num_batched_tokens=REQ_TOKENS * 2,
++        use_kv_connector=mock_kv(matched_tokens=MATCHED_TOKENS, is_async=True),
++    )
++    scheduler.scheduler_reserve_full_isl = True
++
++    [a] = create_requests(
++        num_requests=1, num_tokens=REQ_TOKENS, block_size=BLOCK_SIZE, req_ids=["a"]
++    )
++    [b] = create_requests(
++        num_requests=1, num_tokens=REQ_TOKENS, block_size=BLOCK_SIZE, req_ids=["b"]
++    )
++    [c] = create_requests(
++        num_requests=1, num_tokens=REQ_TOKENS, block_size=BLOCK_SIZE, req_ids=["c"]
++    )
++
++    # Simulate a wedge where A and B already hold 4 blocks each in
++    # skipped_waiting (e.g., free blocks shrank after admission due to stores
++    # or running decodes), while C is still mid-DMA (must NOT be evicted).
++    for req in (a, b):
++        scheduler.requests[req.request_id] = req
++        new_blocks = scheduler.kv_cache_manager.allocate_slots(
++            req,
++            num_new_tokens=0,
++            num_external_computed_tokens=MATCHED_TOKENS,
++            delay_cache_blocks=True,
++        )
++        assert new_blocks is not None
++        req.num_computed_tokens = MATCHED_TOKENS
++        req.status = RequestStatus.WAITING_FOR_REMOTE_KVS
++        scheduler.skipped_waiting.add_request(req)
++        scheduler._inflight_prefills.add(req)
++
++    # C is still actively transferring DMA (not in finished_recving_kv_req_ids).
++    scheduler.requests[c.request_id] = c
++    c_blocks = scheduler.kv_cache_manager.allocate_slots(
++        c,
++        num_new_tokens=0,
++        num_external_computed_tokens=BLOCK_SIZE * 1,
++        delay_cache_blocks=True,
++    )
++    assert c_blocks is not None
++    c.num_computed_tokens = BLOCK_SIZE * 1
++    c.status = RequestStatus.WAITING_FOR_REMOTE_KVS
++    scheduler.skipped_waiting.add_request(c)
++    scheduler._inflight_prefills.add(c)
++
++    # Only 1 block free now (10 - 4 - 4 - 1 = 1). A needs 2 more blocks to run.
++    # Both A and B finish their async KV loads; C is still in flight.
++    scheduler.finished_recving_kv_req_ids.update({a.request_id, b.request_id})
++
++    out = scheduler.schedule()
++
++    # A must be scheduled into running as a new request (never ran before).
++    assert a.status == RequestStatus.RUNNING
++    assert a in scheduler.running
++    assert a.request_id in {r.req_id for r in out.scheduled_new_reqs}
++    # B (completed load) was safely evicted back to waiting with 0 computed
++    # tokens and WAITING status (not PREEMPTED, since it never ran on worker).
++    assert b.status == RequestStatus.WAITING
++    assert b.num_computed_tokens == 0
++    assert b in scheduler.waiting
++    # C (still mid-DMA) was untouched!
++    assert c.status == RequestStatus.WAITING_FOR_REMOTE_KVS
++    assert c in scheduler.skipped_waiting
++
++
++def test_local_waiting_admission_preserves_parked_async_load_reservation():
++    """New non-async waiting requests must not steal blocks reserved for
++    parked async-load requests (cf. upstream #66379)."""
++    BLOCK_SIZE = 16
++    A_TOKENS = BLOCK_SIZE * 8  # 4 external + 4 remaining
++    B_TOKENS = BLOCK_SIZE * 4  # 4 blocks local compute (no external hit)
++    NUM_BLOCKS = 10  # 9 usable: A holds 4 and reserves 4 -> only 1 unreserved block
++
++    scheduler = create_scheduler(
++        block_size=BLOCK_SIZE,
++        num_blocks=NUM_BLOCKS,
++        max_num_seqs=4,
++        max_num_batched_tokens=A_TOKENS * 2,
++        use_kv_connector=mock_kv(matched_tokens=BLOCK_SIZE * 4, is_async=True),
++    )
++
++    [a] = create_requests(
++        num_requests=1, num_tokens=A_TOKENS, block_size=BLOCK_SIZE, req_ids=["a"]
++    )
++    scheduler.add_request(a)
++    scheduler.schedule()
++    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
++
++    # Now switch mock connector so B has 0 external hits (load_kv_async=False).
++    scheduler.connector.get_num_new_matched_tokens = lambda req, n: (0, False)
++    [b] = create_requests(
++        num_requests=1, num_tokens=B_TOKENS, block_size=BLOCK_SIZE, req_ids=["b"]
++    )
++    scheduler.add_request(b)
++    scheduler.schedule()
++
++    # B needs 4 blocks, which fits in raw free (5) but NOT in (5 - 4 reserved = 1).
++    # B must wait so A's tail reservation stays intact.
++    assert b.status == RequestStatus.WAITING
++    assert b not in scheduler.running
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 226da3a1ed88406fa2f1865e80411b36d2533ca6..5bbfe15ebba9a5936a654371590956e2b1bb1168 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -519,8 +519,9 @@ class KVCacheManager:
+                 num_tokens_main_model=full_num_tokens,
+                 apply_admission_cap=True,
+             )
++            available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
+             required_blocks = num_blocks_to_allocate + watermark_blocks
+-            if required_blocks > self.block_pool.get_num_free_blocks():
++            if required_blocks > available_blocks:
+                 return None
+
+         num_tokens_main_model = total_computed_tokens + num_new_tokens
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index daf2b316d0754e21fd43b9f2e811c9c2c504802f..e3af7c491c1386a73f27dfb79678a8a81498c967 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1155,20 +1155,46 @@ class Scheduler(SchedulerInterface):
+                     # only if it fits in (free - other in-flight reservations), to
+                     # avoid deadlock and predictable preemptions.
+                     reserved_blocks = self._inflight_prefill_reserved_blocks()
++                elif request not in self._inflight_prefills:
++                    # Preserve parked async-load reservations across new local
++                    # admissions (cf. upstream #66379) so incoming non-async
++                    # requests do not steal blocks needed by parked loads to
++                    # allocate their uncached tails once transfers complete.
++                    reserved_blocks = self._parked_async_load_reserved_blocks()
+
+-                new_blocks = self.kv_cache_manager.allocate_slots(
+-                    request,
+-                    num_new_tokens,
+-                    num_new_computed_tokens=num_new_local_computed_tokens,
+-                    new_computed_blocks=new_computed_blocks,
+-                    num_lookahead_tokens=effective_lookahead_tokens,
+-                    num_external_computed_tokens=num_external_computed_tokens,
+-                    delay_cache_blocks=load_kv_async,
+-                    num_encoder_tokens=num_encoder_tokens,
+-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
+-                    reserved_blocks=reserved_blocks,
+-                    has_scheduled_reqs=bool(self.running),
+-                )
++                while True:
++                    new_blocks = self.kv_cache_manager.allocate_slots(
++                        request,
++                        num_new_tokens,
++                        num_new_computed_tokens=num_new_local_computed_tokens,
++                        new_computed_blocks=new_computed_blocks,
++                        num_lookahead_tokens=effective_lookahead_tokens,
++                        num_external_computed_tokens=num_external_computed_tokens,
++                        delay_cache_blocks=load_kv_async,
++                        num_encoder_tokens=num_encoder_tokens,
++                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
++                        reserved_blocks=reserved_blocks,
++                        has_scheduled_reqs=bool(self.running),
++                    )
++                    if new_blocks is not None:
++                        break
++                    # Deadlock recovery: when no requests are running, the
++                    # running-preemption loop cannot run. If other requests in
++                    # skipped_waiting (whose async KV loads have already
++                    # completed) pin the KV cache, evict the newest such
++                    # request back to waiting so forward progress can resume.
++                    if (
++                        not self.running
++                        and not load_kv_async
++                        and self.skipped_waiting
++                        and not (
++                            self.connector is not None
++                            and self.connector.has_pending_block_frees()
++                        )
++                        and self._evict_skipped_waiting_request(request)
++                    ):
++                        continue
++                    break
+
+                 if new_blocks is None:
+                     # The request cannot be scheduled.
+@@ -2895,12 +2921,71 @@ class Scheduler(SchedulerInterface):
+             )
+         return delay_free or partial_tail_delay, kv_xfer_params
+
++    def _evict_skipped_waiting_request(self, exclude_request: Request) -> bool:
++        """Evict a completed-load request from skipped_waiting to break a
++        KV-cache capacity deadlock when no requests are running.
++
++        Only requests whose async KV load has already completed (either already
++        promoted back to WAITING/PREEMPTED or present in
++        ``finished_recving_kv_req_ids``) and whose blocks can be freed
++        immediately are eligible, so in-flight DMA transfers are never disturbed.
++        """
++        candidates = [
++            req
++            for req in self.skipped_waiting
++            if req is not exclude_request
++            and req.num_computed_tokens > 0
++            and (
++                req.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
++                or (
++                    req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
++                    and req.request_id in self.finished_recving_kv_req_ids
++                )
++            )
++            and self._request_blocks_can_be_freed(req)
++        ]
++        if not candidates:
++            return False
++
++        if self.policy == SchedulingPolicy.PRIORITY:
++            victim = max(candidates, key=lambda r: (r.priority, r.arrival_time))
++        else:
++            victim = candidates[-1]
++
++        self.skipped_waiting.remove_request(victim)
++        if victim.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
++            self._update_waiting_for_remote_kv(victim)
++        self._free_request_blocks(victim)
++        self.encoder_cache_manager.free(victim)
++        self._inflight_prefills.discard(victim)
++        victim.num_computed_tokens = 0
++        if victim.spec_token_ids:
++            victim.spec_token_ids = []
++        # Preserve WAITING vs PREEMPTED based on whether the worker already
++        # knows about this request (num_preemptions > 0).
++        victim.status = (
++            RequestStatus.PREEMPTED
++            if victim.num_preemptions
++            else RequestStatus.WAITING
++        )
++        self.waiting.prepend_request(victim)
++        logger.warning(
++            "Evicted skipped_waiting request %s back to waiting to break "
++            "KV cache capacity deadlock (running=0, skipped_waiting=%d).",
++            victim.request_id,
++            len(self.skipped_waiting),
++        )
++        return True
++
+     def _request_remaining_blocks(self, request: Request) -> int:
+         """Blocks `request` still needs to allocate to hold its full sequence."""
+         full_num_tokens = min(request.num_tokens, self.max_model_len)
++        num_tokens_need_slot = min(
++            full_num_tokens + self.num_lookahead_tokens, self.max_model_len
++        )
+         return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
+             request_id=request.request_id,
+-            num_tokens=full_num_tokens,
++            num_tokens=num_tokens_need_slot,
+             new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks.blocks,
+             num_encoder_tokens=0,
+             total_computed_tokens=request.num_computed_tokens,
+@@ -2916,6 +3001,16 @@ class Scheduler(SchedulerInterface):
+             self._request_remaining_blocks(req) for req in self._inflight_prefills
+         )
+
++    def _parked_async_load_reserved_blocks(self) -> int:
++        """Num blocks parked (non-running) async-load requests still need to
++        finish their local prefill tails."""
++
++        return sum(
++            self._request_remaining_blocks(req)
++            for req in self._inflight_prefills
++            if req.status != RequestStatus.RUNNING
++        )
++
+     def _update_waiting_for_remote_kv(self, request: Request) -> None:
+         """
+         KV Connector: update request state after async recv is finished.
