@@ -321,7 +321,12 @@ class SimpleCPUOffloadNPUWorker(SimpleCPUOffloadWorker):
         return super().get_finished(finished_req_ids)
 
     def _poll_stream_events(self, is_store: bool) -> int:
-        self._backend.drain_submissions()
+        # Poll only events already published by the background copy thread.
+        # Large CPU->NPU restores can keep aclrtMemcpyBatchAsync busy on the
+        # copy thread for tens of seconds; draining submissions here stalls the
+        # main DP/EP worker loop and causes asymmetric TP-rank timeouts.
+        # Preemption flushes still drain host submissions in _flush_and_sync_all().
+        self._backend.check_error()
         events = self._store_events if is_store else self._load_events
         hwm = self._store_hwm if is_store else self._load_hwm
         while events:

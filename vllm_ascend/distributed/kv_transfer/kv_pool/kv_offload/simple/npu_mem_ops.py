@@ -90,11 +90,26 @@ def copy_blocks(
     src_ids = np.asarray(src_block_ids, dtype=np.int64)
     dst_ids = np.asarray(dst_block_ids, dtype=np.int64)
 
-    # Layout: (num_sub_tensors, n) flattened — contract of swap_blocks_batch.
+    # Coalesce contiguous (src_block, dst_block) runs so each run becomes a
+    # single larger DMA descriptor per sub-tensor while preserving exact bytes.
+    if n > 1:
+        breaks = np.empty(n, dtype=bool)
+        breaks[0] = True
+        breaks[1:] = (src_ids[1:] != src_ids[:-1] + 1) | (dst_ids[1:] != dst_ids[:-1] + 1)
+        run_starts = np.flatnonzero(breaks)
+        run_lens = np.diff(np.append(run_starts, n)).astype(np.int64, copy=False)
+        src_starts = src_ids[run_starts]
+        dst_starts = dst_ids[run_starts]
+    else:
+        src_starts = src_ids
+        dst_starts = dst_ids
+        run_lens = np.ones(1, dtype=np.int64)
+
+    # Layout: (num_sub_tensors, num_runs) flattened — contract of swap_blocks_batch.
     bpb_col = params.bpb[:, None]
-    src_all = (params.src_bases[:, None] + src_ids[None, :] * bpb_col).ravel()
-    dst_all = (params.dst_bases[:, None] + dst_ids[None, :] * bpb_col).ravel()
-    sz_all = np.broadcast_to(bpb_col, (params.num_sub_tensors, n)).ravel().copy()
+    src_all = (params.src_bases[:, None] + src_starts[None, :] * bpb_col).ravel()
+    dst_all = (params.dst_bases[:, None] + dst_starts[None, :] * bpb_col).ravel()
+    sz_all = (bpb_col * run_lens[None, :]).ravel()
 
     batch_src = torch.from_numpy(src_all)
     batch_dst = torch.from_numpy(dst_all)
