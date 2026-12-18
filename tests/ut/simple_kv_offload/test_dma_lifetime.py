@@ -512,3 +512,107 @@ def test_copy_blocks_coalesces_contiguous_runs_only(monkeypatch):
     assert d_ptrs[1] == dst["k"].data_ptr() + 9 * 8
     assert s_ptrs[2] == src["k"].data_ptr() + 11 * 8
     assert d_ptrs[2] == dst["k"].data_ptr() + 8 * 8
+
+
+def test_staged_copy_context_byte_exact_h2d_and_d2h(npu):
+    torch.manual_seed(1234)
+    # Heterogeneous per-layer block sizes exercising int64 (256), int32 (100), int8 (65)
+    npu_caches = {
+        "layer0": torch.randint(-128, 127, (32, 256), dtype=torch.int8),
+        "layer1": torch.randint(-128, 127, (32, 100), dtype=torch.int8),
+        "layer2": torch.randint(-128, 127, (32, 64), dtype=torch.int8),
+        "layer3": torch.randint(-128, 127, (32, 65), dtype=torch.int8),
+    }
+    cpu_caches = {
+        "layer0": torch.randint(-128, 127, (40, 256), dtype=torch.int8),
+        "layer1": torch.randint(-128, 127, (40, 100), dtype=torch.int8),
+        "layer2": torch.randint(-128, 127, (40, 64), dtype=torch.int8),
+        "layer3": torch.randint(-128, 127, (40, 65), dtype=torch.int8),
+    }
+    # Force chunk_blocks=3 so 10-block transfers exercise 4 ping-pong chunks + remainder chunk
+    ctx = npu_mem_ops.StagedCopyContext(
+        list(npu_caches.values()),
+        list(cpu_caches.values()),
+        [256, 100, 64, 65],
+        torch.device("cpu"),
+        chunk_blocks=3,
+        pin_memory=False,
+    )
+    assert ctx._view_dtypes == [torch.int64, torch.int32, torch.int64, torch.int8]
+    load_stream = MagicMock()
+    store_stream = MagicMock()
+
+    # 1. Scattered H2D (10 blocks -> 4 chunks: 3, 3, 3, 1)
+    src_h2d = [35, 2, 19, 18, 17, 0, 39, 7, 8, 9]
+    dst_h2d = [10, 1, 25, 4, 29, 0, 31, 14, 15, 16]
+    expected_cpu = {k: v[src_h2d].clone() for k, v in cpu_caches.items()}
+    keep = []
+    ctx.copy_h2d(src_h2d, dst_h2d, load_stream, keep_alive=keep)
+    assert len(keep) == 1  # single dst index tensor retained
+    for k in npu_caches:
+        assert torch.equal(npu_caches[k][dst_h2d], expected_cpu[k])
+
+    # 2. Scattered D2H right after H2D (verifies cross-stream wait_event on shared npu_staging)
+    src_d2h = [0, 31, 14, 15, 16, 10, 1, 25, 4, 29]
+    dst_d2h = [38, 37, 20, 21, 22, 5, 6, 3, 11, 12]
+    expected_npu = {k: v[src_d2h].clone() for k, v in npu_caches.items()}
+    ctx.copy_d2h(src_d2h, dst_d2h, store_stream)
+    assert store_stream.wait_event.call_count == 1
+    for k in cpu_caches:
+        assert torch.equal(cpu_caches[k][dst_d2h], expected_npu[k])
+
+    # 3. Contiguous H2D right after D2H (verifies fast contiguous slice path + cross-stream wait_event)
+    src_c = [20, 21, 22, 23, 24, 25, 26]
+    dst_c = [2, 3, 4, 5, 6, 7, 8]
+    expected_c = {k: v[src_c].clone() for k, v in cpu_caches.items()}
+    keep_c = []
+    ctx.copy_h2d(src_c, dst_c, load_stream, keep_alive=keep_c)
+    assert keep_c == []  # contiguous dst needs no index tensor
+    assert load_stream.wait_event.call_count == 1
+    for k in npu_caches:
+        assert torch.equal(npu_caches[k][dst_c], expected_c[k])
+
+    # 4. Single-block back-to-back H2D (verifies ping-pong slot alternation across jobs)
+    ctx.copy_h2d([30], [20], load_stream)
+    ctx.copy_h2d([31], [21], load_stream)
+    for k in npu_caches:
+        assert torch.equal(npu_caches[k][20], cpu_caches[k][30])
+        assert torch.equal(npu_caches[k][21], cpu_caches[k][31])
+
+    # 5. Empty transfer is a no-op
+    ctx.copy_h2d([], [], load_stream)
+    ctx.copy_d2h([], [], store_stream)
+
+
+def test_staged_copy_backend_end_to_end(npu):
+    torch.manual_seed(99)
+    npu_caches = {"kv": torch.zeros((16, 128), dtype=torch.int8)}
+    cpu_caches = {"kv": torch.randint(-128, 127, (16, 128), dtype=torch.int8)}
+    load_stream = MagicMock()
+    store_stream = MagicMock()
+    be = copy_backend.NPUDmaCopyBackend()
+    be.init(npu_caches, cpu_caches, torch.device("cpu"), load_stream, store_stream)
+    # Inject StagedCopyContext on CPU device to test full copy_loop integration
+    be._staging = npu_mem_ops.StagedCopyContext(
+        [npu_caches["kv"]], [cpu_caches["kv"]], [128], torch.device("cpu"), chunk_blocks=2, pin_memory=False
+    )
+    try:
+        worker = make_worker(be)
+        src_ids = [15, 3, 7, 1, 9]
+        dst_ids = [2, 11, 0, 14, 6]
+        expected = cpu_caches["kv"][src_ids].clone()
+        be.launch_copy(src_ids, dst_ids, False, 1, worker._load_events)
+        be.drain_submissions()
+        assert torch.equal(npu_caches["kv"][dst_ids], expected)
+        worker._load_events[0][1].ready = True
+        assert worker._poll_stream_events(False) == 1
+
+        # Store back to different CPU slots
+        cpu_dst = [4, 5, 8, 10, 12]
+        be.launch_copy(dst_ids, cpu_dst, True, 2, worker._store_events)
+        be.drain_submissions()
+        assert torch.equal(cpu_caches["kv"][cpu_dst], expected)
+        worker._store_events[0][1].ready = True
+        assert worker._poll_stream_events(True) == 2
+    finally:
+        be.shutdown()
