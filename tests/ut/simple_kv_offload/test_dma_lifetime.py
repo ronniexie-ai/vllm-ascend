@@ -464,3 +464,51 @@ def test_empty_transfer_does_not_call_dma_but_completes_its_event(backend, monke
     swap.assert_not_called()
     assert worker._load_hwm == 1
     assert not backend._keep_alive
+
+
+def test_poll_stream_events_does_not_block_on_inflight_submission(backend, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    original = copy_backend.copy_blocks
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=2)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(copy_backend, "copy_blocks", blocked)
+    worker = make_worker(backend)
+    backend._SUBMISSION_TIMEOUT = 0.05
+    try:
+        backend.launch_copy([0], [1], False, 1, worker._load_events)
+        assert entered.wait(timeout=2)
+        # Polling must return immediately instead of waiting on drain_submissions().
+        assert worker._poll_stream_events(False) == -1
+    finally:
+        release.set()
+        backend._SUBMISSION_TIMEOUT = 2.0
+        backend.drain_submissions()
+    worker._load_events[0][1].ready = True
+    assert worker._poll_stream_events(False) == 1
+
+
+def test_copy_blocks_coalesces_contiguous_runs_only(monkeypatch):
+    src = {"k": torch.zeros((16, 8), dtype=torch.int8), "v": torch.zeros((16, 4), dtype=torch.int8)}
+    dst = {"k": torch.zeros((16, 8), dtype=torch.int8), "v": torch.zeros((16, 4), dtype=torch.int8)}
+    params = npu_mem_ops.build_params(src, dst, npu_mem_ops.DIRECTION_H2D)
+    captured = []
+
+    def capture(s, d, sz, direction):
+        captured.append((s.tolist(), d.tolist(), sz.tolist(), direction))
+
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", capture, raising=False)
+    npu_mem_ops.copy_blocks([2, 3, 4, 10, 11], [5, 6, 7, 9, 8], params)
+    assert len(captured) == 1
+    s_ptrs, d_ptrs, sizes, direction = captured[0]
+    assert direction == npu_mem_ops.DIRECTION_H2D
+    assert sizes == [24, 8, 8, 12, 4, 4]
+    assert s_ptrs[0] == src["k"].data_ptr() + 2 * 8
+    assert d_ptrs[0] == dst["k"].data_ptr() + 5 * 8
+    assert s_ptrs[1] == src["k"].data_ptr() + 10 * 8
+    assert d_ptrs[1] == dst["k"].data_ptr() + 9 * 8
+    assert s_ptrs[2] == src["k"].data_ptr() + 11 * 8
+    assert d_ptrs[2] == dst["k"].data_ptr() + 8 * 8

@@ -7,6 +7,7 @@ and uses ``torch.npu`` streams/events.
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 
@@ -25,7 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.simple.npu_mem_ops i
 class NPUDmaCopyBackend:
     """Submit asynchronous DMA and retain its descriptors until completion."""
 
-    _SUBMISSION_TIMEOUT = 30.0
+    _SUBMISSION_TIMEOUT = float(os.getenv("VLLM_ASCEND_KV_OFFLOAD_DRAIN_TIMEOUT", "180.0"))
     _SHUTDOWN_TIMEOUT = 5.0
 
     def __init__(self) -> None:
